@@ -24,6 +24,8 @@ data/**
 logs/**
 !logs/.gitkeep
 models/**
+!models/
+models/*
 *.db
 *.sqlite
 *.sqlite3

@@ -1,4 +1,4 @@
-FROM ../Qwen_Qwen3-4B-Instruct-2507-Q4_K_M.gguf
+FROM ./models/Qwen_Qwen3-4B-Instruct-2507-Q4_K_M.gguf
 
 PARAMETER temperature 0.2
 PARAMETER top_p 0.8

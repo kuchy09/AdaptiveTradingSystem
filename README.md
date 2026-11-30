@@ -4,8 +4,25 @@ The nine-phase implementation plan, current completion status, safety boundaries
 
 ## Current implementation
 
-- Phase 1: Python 3.11.9 environment, Ollama `Modelfile`, and Git source tracking. Ollama service/model connectivity still needs verification.
-- Phase 2: read-only MT5 connector, validated historical candle collector, Parquet storage, SQLite collection metadata, and DuckDB query support. A live collection run remains outstanding; DuckDB's native DLL is currently blocked by Windows application control.
+- Phases 1–2: Python 3.11.9, Ollama `Modelfile`, read-only MT5 connector, historical collector, validation, Parquet storage, SQLite metadata, and DuckDB query code. Ollama and live MT5 data are not verified; DuckDB's native DLL is blocked by Windows application control.
+- Phases 3–5: deterministic trailing indicators/regimes, confirmed market structure, standardized agent reports, first-pass agents, risk veto, deterministic `NO_TRADE` decision engine, and optional Qwen explanations.
+- Phases 6, 8, and 9: leakage-aware walk-forward helpers, optional XGBoost/HMM training adapters, model registry with manual promotion gate, simple cost-aware backtest, paper ledger, and prediction degradation monitor.
+- Phase 7: fail-closed sizing/stop checks only. No order-placement functionality exists or is enabled.
+
+The research components are early-stage building blocks. Tests use synthetic data; they do not establish live data quality, predictive performance, or profitability. See [ROADMAP.md](ROADMAP.md) for remaining user/environment actions.
+
+## Local Qwen model
+
+The project uses Qwen3 4B Instruct 2507, Q4_K_M, through the existing Ollama `Modelfile`. Keep the GGUF in your Downloads folder; the setup script verifies its checksum and places it in the ignored `models/` folder when needed. Git tracks the setup and checksum, not the 2.50 GB binary. Run the setup script from the repository root:
+
+```powershell
+.\scripts\setup_qwen_model.ps1
+ollama run qwen3-trading
+```
+
+The setup script accepts the exact model from either your Downloads folder or the project's `models/` folder, checks the expected byte size and SHA-256, then builds the unchanged `qwen3-trading` Ollama model from `Modelfile`. If Ollama is not running yet, start it and rerun the script. To verify only the local file without building the Ollama model, run `.\scripts\setup_qwen_model.ps1 -SkipOllamaCreate`.
+
+The required GGUF is 2,497,280,736 bytes (about 2.33 GiB), SHA-256 `2fde00ce69dd4899c70d020845e2638353015bba0fdf161b3eb965f2bca4464e`. Keep that file in Downloads when cloning the project on another machine. The detailed hardware snapshot and prior inference check are in [HARDWARE_INVENTORY.md](HARDWARE_INVENTORY.md).
 
 ## Historical market data collection
 
@@ -36,3 +53,5 @@ Files are stored under `data/historical/symbol=<symbol>/timeframe=<timeframe>/ca
 ```
 
 The MT5 terminal must be running and logged in for live collection. If needed, pass `--terminal-path` with the terminal executable path. MT5 history availability depends on the broker terminal's downloaded history and configured chart history limits.
+
+Optional Phase 6 model dependencies are listed separately in `requirements-modeling.txt`; the project does not download model weights or train models during installation.

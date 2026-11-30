@@ -14,15 +14,15 @@ This is the project’s implementation plan and status record. Work proceeds pha
 
 | Phase | Status | Current checkpoint |
 |---|---|---|
-| 1. Desktop and AI infrastructure | In progress | Python 3.11.9 and Ollama 0.40.19 client are present. `Modelfile` exists. Ollama endpoint was not running at last inspection; model availability and Python-to-Ollama communication remain to verify. Git initialization is pending filesystem permission for the protected `.git` directory. Hardware inventory remains incomplete because Windows system inventory APIs were unavailable in this environment. |
-| 2. Market data infrastructure | In progress | Read-only MT5 connector and historical candle collector are present. UTC/OHLC validation, Parquet upsert storage, SQLite collection metadata, and DuckDB Parquet query support are implemented. Offline tests cover these components. The DuckDB DLL is blocked by the current Windows application-control policy, so its query test is skipped; the collector has not yet been run against the live terminal. |
-| 3. Market intelligence | Not started | Technical indicators, market structure, deterministic regime and volatility-transition analysis, and historical evaluation remain. |
-| 4. Multi-agent development | Not started | Technical, news, market-intelligence, predictive, risk, and strategy-selection agents remain. Define shared report contracts before adding agents. |
-| 5. Central decision engine | Not started | Qwen orchestration, agent communication, structured decisions, conflict handling, and explicit no-trade behavior remain. |
-| 6. Predictive intelligence | Not started | XGBoost, HMM regime modeling, feature selection, leakage-safe walk-forward validation, and a model registry remain. |
-| 7. Trading execution | Not started; gated | Execution gateway, sizing, stop validation, reconciliation, and emergency shutdown remain disabled until research and simulation gates pass. |
-| 8. Backtesting and paper trading | Not started | Independent strategy backtests, costs and slippage, regime evaluation, forward paper trading, and prediction outcome tracking remain. |
-| 9. Continuous learning | Not started | Agent evaluation, degradation monitoring, validated retraining, model comparisons, and gated model promotion remain. |
+| 1. Desktop and AI infrastructure | In progress | Python 3.11.9, Ollama 0.40.19, and the Qwen3 GGUF are present locally; endpoint and inference were verified on 2026-11-30. Hardware inventory is documented in `HARDWARE_INVENTORY.md`. The GGUF is Git LFS tracked locally; GitHub push requires a plan allowing 2.33 GiB per file (Team/Enterprise Cloud) or a smaller model. |
+| 2. Market data infrastructure | In progress | Read-only MT5 connector, UTC/OHLC validation, completed-candle collector, Parquet upsert storage, SQLite metadata, and DuckDB Parquet query support are present. No live collection has been run. DuckDB's native DLL is blocked by Windows application control, so its query test is skipped. |
+| 3. Market intelligence | In progress | Trailing EMA/RSI/ATR/realized-volatility indicators, confirmed swing points, support/resistance snapshots, and deterministic trend/volatility regimes are implemented. Historical evaluation and user-data validation remain. |
+| 4. Multi-agent development | In progress | Versioned `AgentReport` contract plus technical, market-intelligence, news boundary, predictive adapter, risk-veto, and strategy-selection agents are present. News sentiment is intentionally unimplemented until a validated analyzer/source is chosen. |
+| 5. Central decision engine | In progress | Deterministic consensus requires fresh reports and a risk report; a risk veto forces `NO_TRADE`. Ollama can produce a bounded explanation only; it cannot change the decision. Live Ollama integration remains unverified. |
+| 6. Predictive intelligence | In progress | Expanding walk-forward splits, future-direction labels, training-only feature selection, optional XGBoost/HMM trainers, and approval-gated model metadata registry are present. Optional training packages are not installed; no model has been trained or promoted. |
+| 7. Trading execution | Gated; disabled | Position sizing and stop validation helpers plus a fail-closed execution placeholder are present. There are no order-placement methods. Reconciliation and kill-switch integration remain future work and execution must stay disabled. |
+| 8. Backtesting and paper trading | In progress | Next-bar, one-bar simulation includes spread, slippage, and commissions; JSONL paper ledger is present. Multi-position portfolio behavior and regime-stratified forward validation remain. |
+| 9. Continuous learning | In progress | Rolling prediction outcome monitor and explicit model promotion gate are present. Automated retraining, drift policy, and rollback workflows remain unimplemented. |
 
 ## Phase 1 — Desktop and AI infrastructure
 
@@ -95,6 +95,11 @@ Track agent/model quality, detect degradation, retrain only from validated datas
 
 ## Immediate next work
 
-1. Complete Phase 1's hardware and Ollama/model verification.
-2. Finish Phase 2 storage/query and metadata components, then perform a read-only collection run against MT5.
-3. Begin Phase 3 with deterministic indicators and historical validation; do not jump to predictive or execution work before the data foundation is verified.
+1. Push the LFS model only after confirming the GitHub repository owner's plan supports a 2.33 GiB individual file; otherwise select a smaller GGUF.
+2. Run a read-only MT5 collection into ignored local data, then verify DuckDB on this Windows installation.
+3. Validate indicators, regimes, and the baseline backtest on the collected dataset before training or paper evaluation.
+4. Install optional modeling dependencies only when ready to train; keep MT5 order execution disabled.
+
+## Current test checkpoint
+
+The offline suite currently reports **29 passed, 1 skipped**. The skipped test is the DuckDB native query test because Windows application control blocks its native extension. These tests use synthetic candles and do not validate live broker data or strategy profitability.
