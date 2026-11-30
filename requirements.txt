@@ -1,0 +1,7 @@
+# Existing MT5/data environment plus historical Parquet collection.
+MetaTrader5>=5.0.6231
+numpy>=2.4
+pandas>=3.1
+pyarrow>=20
+duckdb>=1.2
+pytest>=8
