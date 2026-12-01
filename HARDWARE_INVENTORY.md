@@ -28,3 +28,10 @@ The USB disk devices reported by PnP were disconnected and are not included as a
 - The existing local model uses a 4,096-token context in `Modelfile`. The successful smoke check used 256 tokens to reduce memory pressure. Only 1.54 GiB was free before inference, so memory pressure and CPU latency are practical limits on this 8 GiB integrated-graphics machine.
 
 This is a connectivity/smoke check, not a performance benchmark. No trading data was sent to the model.
+
+### Recheck on 2026-12-01
+
+- Rebuilt `qwen3-trading:latest` from the repository `Modelfile`; Ollama reused the existing GGUF layer with SHA-256 `2fde00ce69dd4899c70d020845e2638353015bba0fdf161b3eb965f2bca4464e`.
+- `http://127.0.0.1:11434/api/version` responded with Ollama `0.40.19`. `/api/tags` confirmed `qwen3-trading:latest`, Qwen3, 4.0B parameters, and Q4_K_M quantization.
+- The project Python verifier passed both service/model health checks and a synthetic `NO_TRADE` explanation request. It returned a non-empty explanation; no market data was sent.
+- The model's purpose is unchanged: it explains an already computed decision and cannot change the action or bypass risk controls.

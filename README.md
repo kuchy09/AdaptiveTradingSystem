@@ -4,7 +4,7 @@ The nine-phase implementation plan, current completion status, safety boundaries
 
 ## Current implementation
 
-- Phases 1–2: Python 3.11.9, Ollama `Modelfile`, read-only MT5 connector, historical collector, validation, Parquet storage, SQLite metadata, and DuckDB query code. Ollama and live MT5 data are not verified; DuckDB's native DLL is blocked by Windows application control.
+- Phases 1–2: Python 3.11.9, verified Ollama service/model connectivity, read-only MT5 connector, historical collector, validation, Parquet storage, SQLite metadata, and DuckDB query code. A live MT5 collection has not been verified; DuckDB's native DLL is blocked by Windows application control.
 - Phases 3–5: deterministic trailing indicators/regimes, confirmed market structure, standardized agent reports, first-pass agents, risk veto, deterministic `NO_TRADE` decision engine, and optional Qwen explanations.
 - Phases 6, 8, and 9: leakage-aware walk-forward helpers, optional XGBoost/HMM training adapters, model registry with manual promotion gate, simple cost-aware backtest, paper ledger, and prediction degradation monitor.
 - Phase 7: fail-closed sizing/stop checks only. No order-placement functionality exists or is enabled.
@@ -21,6 +21,12 @@ ollama run qwen3-trading
 ```
 
 The setup script accepts the exact model from either your Downloads folder or the project's `models/` folder, checks the expected byte size and SHA-256, then builds the unchanged `qwen3-trading` Ollama model from `Modelfile`. If Ollama is not running yet, start it and rerun the script. To verify only the local file without building the Ollama model, run `.\scripts\setup_qwen_model.ps1 -SkipOllamaCreate`.
+
+Verify the local service, installed model, and Python inference path with:
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\verify_ollama.py
+```
 
 The required GGUF is 2,497,280,736 bytes (about 2.33 GiB), SHA-256 `2fde00ce69dd4899c70d020845e2638353015bba0fdf161b3eb965f2bca4464e`. Keep that file in Downloads when cloning the project on another machine. The detailed hardware snapshot and prior inference check are in [HARDWARE_INVENTORY.md](HARDWARE_INVENTORY.md).
 
