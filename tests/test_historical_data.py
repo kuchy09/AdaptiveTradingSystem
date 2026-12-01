@@ -4,6 +4,7 @@ import pandas as pd
 import pytest
 
 from infrastructure.data.collector import HistoricalDataCollector
+from infrastructure.data.quality import summarize_data_quality
 from infrastructure.data.storage import ParquetCandleStore
 from infrastructure.data.validator import validate_candles
 from infrastructure.database.duckdb_engine import HistoricalQueryEngine
@@ -100,3 +101,45 @@ def test_duckdb_queries_parquet_with_time_bounds(tmp_path):
 
 def test_duckdb_missing_dataset_returns_empty_frame(tmp_path):
     assert HistoricalQueryEngine(tmp_path).query("XAUUSD", "H1").empty
+
+
+NAIROBI_WEEK = {
+    "timezone": "Africa/Nairobi",
+    "sessions": [
+        {"day": day, "open": "00:00", "close": "23:59"}
+        for day in ("Mon", "Tue", "Wed", "Thu", "Fri")
+    ],
+}
+
+
+def test_quality_report_splits_weekend_closure_from_open_session_gap():
+    full_weekend = sample_frame(("2026-01-02T20:55:00Z", "2026-01-04T21:00:00Z"))
+    closed_report = summarize_data_quality(full_weekend, "M5", NAIROBI_WEEK)
+    assert closed_report["gaps"][0]["classification"] == "likely_market_closure"
+    assert closed_report["gaps"][0]["missing_slots_during_open_sessions"] == 0
+    assert closed_report["gaps"][0]["slots_during_closed_sessions"] > 0
+
+    weekend_plus_open = sample_frame(("2026-01-02T20:55:00Z", "2026-01-05T01:00:00Z"))
+    mixed_report = summarize_data_quality(weekend_plus_open, "M5", NAIROBI_WEEK)
+    assert mixed_report["gaps"][0]["classification"] == "mixed_closure_and_open_gap"
+    assert mixed_report["gaps"][0]["missing_slots_during_open_sessions"] == 48
+    assert mixed_report["gaps"][0]["slots_during_closed_sessions"] > 0
+
+
+def test_quality_report_marks_weekday_gap_as_unexplained():
+    frame = sample_frame(("2026-01-05T01:00:00Z", "2026-01-05T01:10:00Z"))
+    report = summarize_data_quality(frame, "M5", NAIROBI_WEEK)
+    assert report["gaps"][0]["classification"] == "unexplained"
+    assert report["gaps"][0]["missing_slots_during_open_sessions"] == 1
+
+
+def test_collector_verify_repeat_checks_second_upsert(tmp_path):
+    class FakeConnector:
+        def get_candles(self, **kwargs):
+            return sample_frame()
+
+    collector = HistoricalDataCollector(FakeConnector(), ParquetCandleStore(tmp_path))
+    result = collector.verify_repeat("M5", count=2)
+    assert result["passed"] is True
+    assert result["repeat"]["added"] == 0
+    assert result["dataset_unchanged"] is True

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from core.decision import DecisionEngine
+from core.contracts import AgentReport
 
 
 class DecisionOrchestrator:
@@ -10,14 +11,26 @@ class DecisionOrchestrator:
         self.decision_engine = decision_engine or DecisionEngine()
         self.explainer = explainer
 
-    def evaluate(self, reports, instrument: str, now=None) -> dict:
-        decision = self.decision_engine.decide(reports, instrument, now=now)
+    def evaluate(self, reports, instrument: str, now=None, timeframe: str | None = None) -> dict:
+        try:
+            report_list = list(reports)
+        except TypeError:
+            report_list = None
+        decision = self.decision_engine.decide(
+            report_list, instrument, now=now, timeframe=timeframe,
+        )
         explanation = None
         explanation_error = None
         if self.explainer is not None:
             try:
+                safe_reports = [
+                    report.to_dict() for report in (report_list or [])
+                    if isinstance(report, AgentReport)
+                    and report.instrument == instrument
+                    and (timeframe is None or report.timeframe == timeframe)
+                ]
                 explanation = self.explainer.explain(
-                    decision.to_dict(), [report.to_dict() for report in reports],
+                    decision.to_dict(), safe_reports,
                 )
             except Exception as exc:
                 # The language model is explanatory only; failure cannot alter policy output.

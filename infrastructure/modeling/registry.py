@@ -35,21 +35,30 @@ class ModelRegistry:
 
     def register_candidate(self, *, version: str, model_type: str, dataset_fingerprint: str,
                            features: list[str], training_period: tuple[str, str],
-                           validation_metrics: dict, validation_passed: bool, artifact_path: str | None = None):
+                           validation_metrics: dict, validation_passed: bool, artifact_path: str | None = None,
+                           training_metadata: dict | None = None):
         if not VERSION_RE.fullmatch(version) or not model_type or not dataset_fingerprint:
             raise ValueError("version, model_type and dataset_fingerprint are required")
         if not features or len(set(features)) != len(features):
             raise ValueError("features must be non-empty and unique")
         registry = self._load()
-        if any(item["version"] == version for item in registry["models"]):
-            raise ValueError(f"Model version already exists: {version}")
         record = {
             "version": version, "model_type": model_type,
             "dataset_fingerprint": dataset_fingerprint, "features": features,
             "training_period": list(training_period), "validation_metrics": validation_metrics,
+            "training_metadata": training_metadata or {},
             "validation_passed": bool(validation_passed), "artifact_path": artifact_path,
             "status": "candidate", "created_utc": datetime.now(timezone.utc).isoformat(),
         }
+        existing = next((item for item in registry["models"] if item["version"] == version), None)
+        if existing is not None:
+            if existing["status"] != "candidate":
+                raise ValueError(f"Cannot replace non-candidate model version: {version}")
+            record["created_utc"] = existing["created_utc"]
+            record["updated_utc"] = datetime.now(timezone.utc).isoformat()
+            registry["models"][registry["models"].index(existing)] = record
+            self._save(registry)
+            return record
         registry["models"].append(record)
         self._save(registry)
         return record

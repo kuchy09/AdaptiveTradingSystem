@@ -10,16 +10,22 @@ class OptionalModelDependencyError(RuntimeError):
     pass
 
 
-def walk_forward_splits(n_samples: int, min_train_size: int, test_size: int, step_size: int | None = None):
-    """Return expanding-window positional train/test slices with no overlap."""
+def walk_forward_splits(
+    n_samples: int, min_train_size: int, test_size: int,
+    step_size: int | None = None, purge: int = 0,
+):
+    """Return expanding-window splits, purging outcomes that overlap the test."""
     step = test_size if step_size is None else step_size
-    if n_samples < 1 or min_train_size < 2 or test_size < 1 or step < 1:
+    if n_samples < 1 or min_train_size < 2 or test_size < 1 or step < 1 or purge < 0:
         raise ValueError("Invalid walk-forward split sizes")
     splits = []
     test_start = min_train_size
-    while test_start < n_samples:
-        test_end = min(test_start + test_size, n_samples)
-        splits.append((slice(0, test_start), slice(test_start, test_end)))
+    while test_start + test_size <= n_samples:
+        test_end = test_start + test_size
+        train_end = test_start - purge
+        if train_end < 2:
+            raise ValueError("purge leaves fewer than two training rows")
+        splits.append((slice(0, train_end), slice(test_start, test_end)))
         test_start += step
     return splits
 
@@ -29,8 +35,10 @@ def future_direction_labels(close: pd.Series, horizon: int = 1) -> pd.Series:
     if horizon < 1:
         raise ValueError("horizon must be positive")
     future = close.shift(-horizon)
-    labels = (future > close).astype("float64")
-    labels[future.isna()] = np.nan
+    labels = pd.Series(np.nan, index=close.index, dtype="float64")
+    valid = future.notna() & close.notna() & np.isfinite(close) & np.isfinite(future)
+    labels.loc[valid & (future > close)] = 1.0
+    labels.loc[valid & (future < close)] = 0.0
     return labels
 
 

@@ -38,3 +38,19 @@ class HistoricalDataCollector:
 
     def collect_all(self, count: int = 1000, timeframes=DEFAULT_TIMEFRAMES) -> list[dict]:
         return [self.collect(timeframe, count=count) for timeframe in timeframes]
+
+    def verify_repeat(self, timeframe: str, count: int = 1000) -> dict:
+        """Collect twice and verify the second upsert adds no duplicate rows."""
+        first = self.collect(timeframe, count=count)
+        after_first = self.store.read(self.symbol, timeframe)
+        second = self.collect(timeframe, count=count)
+        after_repeat = self.store.read(self.symbol, timeframe)
+        unchanged = after_first.equals(after_repeat)
+        passed = second["added"] == 0 and second["total"] == first["total"] and unchanged
+        return {
+            "timeframe": timeframe,
+            "first": first,
+            "repeat": second,
+            "dataset_unchanged": unchanged,
+            "passed": passed,
+        }

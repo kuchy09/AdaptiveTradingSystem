@@ -1,0 +1,157 @@
+"""Build a complete timestamped agent-report bundle from live MT5 snapshots."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from agents import (MarketIntelligenceAgent, NewsSocialIntelligenceAgent,
+                    PredictiveAgent, RiskAgent, ScalpingAgent,
+                    StrategySelectionAgent, TechnicalAgent)
+from agents._base import make_report
+from core.orchestrator import DecisionOrchestrator
+from infrastructure.execution.portfolio_risk import MT5PortfolioRiskSource, RiskStateStore
+
+
+class LiveAgentPipeline:
+    """Run every project agent on completed MT5 candles and live account data.
+
+    News/social input providers are injected and must be configured. Portfolio
+    A persistent ``risk_source`` supplies verified baselines and broker-derived
+    open exposure by default. Untrusted or unresolved risk becomes an explicit veto.
+    """
+
+    TIMEFRAMES = ("M5", "M15", "M30", "H1", "H4")
+
+    def __init__(self, connector, *, news_source, predictive_model=None,
+                 risk_source=None, technical=None, market=None, risk=None, strategy=None, scalping=None):
+        self.connector = connector
+        self.news_source = news_source
+        self.predictive_model = predictive_model
+        self.risk_source = risk_source or MT5PortfolioRiskSource(connector, RiskStateStore())
+        self.technical = technical or TechnicalAgent()
+        self.market = market or MarketIntelligenceAgent()
+        self.risk = risk or RiskAgent()
+        self.strategy = strategy or StrategySelectionAgent()
+        self.scalping = scalping or ScalpingAgent()
+        self.news = NewsSocialIntelligenceAgent()
+        self.predictive = PredictiveAgent()
+        self.orchestrator = DecisionOrchestrator()
+
+    def run_once(self, *, instrument="XAUUSD", timeframes=None, risk_state=None,
+                 now=None, candle_count=500):
+        now = now or datetime.now(timezone.utc)
+        timeframes = tuple(timeframes or self.TIMEFRAMES)
+        if not timeframes or any(tf not in self.TIMEFRAMES for tf in timeframes):
+            raise ValueError("Unsupported or empty live timeframe selection")
+        if not self.connector.connected:
+            self.connector.connect()
+        if risk_state is None and self.risk_source is not None:
+            risk_state = self.risk_source.snapshot(now=now)
+        required = {"peak_equity", "daily_start_equity", "open_risk_fraction", "trusted"}
+        if not isinstance(risk_state, dict) or required - risk_state.keys():
+            raise ValueError("Risk state must include verified peak/daily equity, open risk, and trusted status")
+        account = self.connector.get_account_status()
+        tick = self.connector.get_tick(instrument)
+        if abs((now.astimezone(timezone.utc) - tick["time"]).total_seconds()) > 30:
+            raise RuntimeError("MT5 quote is stale; live report generation aborted")
+        news_items = self.news_source.fetch(instrument)
+        frames = {tf: self.connector.get_candles(instrument, timeframe=tf, count=candle_count, start_pos=1)
+                  for tf in timeframes}
+        reports = []
+        per_timeframe = {}
+        decisions = {}
+        for tf, candles in frames.items():
+            technical = self.technical.analyze(candles, instrument, tf)
+            market = self.market.analyze(candles, instrument, tf)
+            atr = self._evidence_number(market, "atr")
+            if atr is None:
+                # Market agent represents missing ATR as an evidence label; fail closed.
+                risk_report = self.risk.review(
+                    reports=(), instrument=instrument, timeframe=tf, equity=account["equity"],
+                    peak_equity=risk_state["peak_equity"], spread=tick["spread"], atr=0,
+                    daily_start_equity=risk_state["daily_start_equity"],
+                    open_risk_fraction=risk_state["open_risk_fraction"], free_margin=account["margin_free"],
+                    account_snapshot_time=now, market_snapshot_time=tick["time"], now=now)
+            else:
+                risk_report = self.risk.review(
+                    reports=(), instrument=instrument, timeframe=tf, equity=account["equity"],
+                    peak_equity=risk_state["peak_equity"], spread=tick["spread"], atr=atr,
+                    daily_start_equity=risk_state["daily_start_equity"],
+                    open_risk_fraction=risk_state["open_risk_fraction"], free_margin=account["margin_free"],
+                    margin_level=account.get("margin_level", 0), account_snapshot_time=now,
+                    market_snapshot_time=tick["time"], now=now)
+            interval_minutes = {"M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240}[tf]
+            last_bar_time = candles.iloc[-1]["time"].to_pydatetime()
+            bar_age = (now.astimezone(timezone.utc) - last_bar_time.astimezone(timezone.utc)).total_seconds()
+            if bar_age < 0 or bar_age > interval_minutes * 60 * 3:
+                risk_report = make_report("risk", instrument, tf, "FLAT", 1.0,
+                                          "Risk veto: latest completed bar is stale or future-dated.",
+                                          evidence=("stale_live_candle_history",), veto=True, timestamp=now)
+            if not risk_state["trusted"] or risk_state.get("unresolved_positions", 0) > 0:
+                risk_report = make_report(
+                    "risk", instrument, tf, "FLAT", 1.0,
+                    "Risk veto: portfolio baseline or open-position risk is unresolved.",
+                    evidence=("untrusted_portfolio_baseline" if not risk_state["trusted"] else "unresolved_open_position_risk",),
+                    veto=True, timestamp=now)
+            news = self.news.analyze(news_items, instrument, tf, now=now)
+            predictive = self._predict(candles, instrument, tf)
+            selected = self.strategy.select(
+                instrument=instrument, timeframe=tf, market_report=market,
+                technical_report=technical, predictive_report=predictive,
+                risk_report=risk_report, now=now)
+            items = [technical, market, news, predictive, risk_report, selected]
+            if tf == "M5":
+                items.append(self.scalping.analyze(
+                    candles, instrument=instrument, timeframe=tf,
+                    market_report=market, technical_report=technical,
+                    risk_report=risk_report, predictive_report=predictive, now=now))
+            per_timeframe[tf] = items
+            reports.extend(items)
+            decisions[tf] = self.orchestrator.evaluate(items, instrument, now=now, timeframe=tf)["decision"]
+        return {"instrument": instrument, "timestamp": now, "account": account,
+                "tick": tick, "reports_by_timeframe": per_timeframe, "reports": reports,
+                "decisions": decisions}
+
+    def run_and_route(self, runtime, *, instrument="XAUUSD", timeframes=None,
+                      risk_state=None, mode="paper", plans=None, simulated_prices=None,
+                      now=None, candle_count=500):
+        """Run the whole agent bundle, then route each timeframe's decision.
+
+        Paper is the default. Demo mode still requires an armed demo gateway,
+        and each timeframe needs its own explicit protective plan.
+        """
+        bundle = self.run_once(instrument=instrument, timeframes=timeframes,
+                               risk_state=risk_state, now=now, candle_count=candle_count)
+        plans, simulated_prices = plans or {}, simulated_prices or {}
+        routed = {}
+        for timeframe, reports in bundle["reports_by_timeframe"].items():
+            market_report = next(report for report in reports if report.agent_id == "market_intelligence")
+            atr = self._evidence_number(market_report, "atr")
+            routed[timeframe] = runtime.process(
+                reports, instrument=instrument, timeframe=timeframe, mode=mode,
+                plan=plans.get(timeframe), simulated_price=simulated_prices.get(timeframe),
+                atr=atr, idempotency_key=f"{instrument}:{timeframe}:{bundle['timestamp'].isoformat()}",
+                now=bundle["timestamp"],
+            )
+        bundle["routes"] = routed
+        return bundle
+
+    def _predict(self, candles, instrument, timeframe):
+        if self.predictive_model is None:
+            return self.predictive.analyze_prediction(instrument=instrument, timeframe=timeframe)
+        return self.predictive.predict_latest(
+            candles, model_path=self.predictive_model["model_path"],
+            metadata_path=self.predictive_model["metadata_path"],
+            instrument=instrument, timeframe=timeframe)
+
+    @staticmethod
+    def _evidence_number(report, key):
+        prefix = key + "="
+        for item in report.evidence:
+            if item.startswith(prefix):
+                try:
+                    value = float(item[len(prefix):])
+                    return value if value > 0 else None
+                except ValueError:
+                    return None
+        return None

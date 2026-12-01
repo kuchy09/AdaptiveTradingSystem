@@ -4,12 +4,120 @@ The nine-phase implementation plan, current completion status, safety boundaries
 
 ## Current implementation
 
-- Phases 1–2: Python 3.11.9, verified Ollama service/model connectivity, read-only MT5 connector, historical collector, validation, Parquet storage, SQLite metadata, and DuckDB query code. A live MT5 collection has not been verified; DuckDB's native DLL is blocked by Windows application control.
-- Phases 3–5: deterministic trailing indicators/regimes, confirmed market structure, standardized agent reports, first-pass agents, risk veto, deterministic `NO_TRADE` decision engine, and optional Qwen explanations.
-- Phases 6, 8, and 9: leakage-aware walk-forward helpers, optional XGBoost/HMM training adapters, model registry with manual promotion gate, simple cost-aware backtest, paper ledger, and prediction degradation monitor.
+- Phases 1–2: Python 3.11.9, verified Ollama service/model connectivity, read-only MT5 collector, validated Parquet storage, SQLite metadata, DuckDB query code, reusable quality summaries, and optional broker-session-aware gap handling. On 2026-12-01, a live repeat check passed for M5, M15, M30, H1, and H4; each second collection added zero rows. The latest stored datasets have zero duplicate timestamps. Broker-specific classification still needs the XAUUSD session schedule.
+- Phases 3–5: deterministic market intelligence, independent versioned agents including news/social and M5 scalping, risk veto, deterministic `NO_TRADE` decision engine, and optional Qwen explanations.
+- Phase 6: reproducible XGBoost/HMM research pipeline with purged walk-forward validation, training-fold feature selection, probability calibration, prevalence baseline comparison, versioned artifacts, and approval-gated registry. The saved XAUUSD candidates currently fail the promotion gate and remain unpromoted. Phases 8–9 include a cost-aware backtest, paper ledger, and prediction degradation monitor.
 - Phase 7: fail-closed sizing/stop checks only. No order-placement functionality exists or is enabled.
 
 The research components are early-stage building blocks. Tests use synthetic data; they do not establish live data quality, predictive performance, or profitability. See [ROADMAP.md](ROADMAP.md) for remaining user/environment actions.
+
+## Phase 3 — Market intelligence
+
+`MarketIntelligenceAgent` emits deterministic trend and volatility regimes, current indicators, confirmed support/resistance levels, and data-gap context. Feature definitions are tagged `market-intel-v1`: EMA(12/26), RSI(14), ATR(14), 20-bar realized volatility, normalized EMA spread for trend strength, and ATR/close volatility bands. The realized-volatility window is separate from the 30-bar regime statistics window. Regimes use a ±0.8 trend-strength threshold; volatility transition is ATR/close above 1.5 times the preceding 30-bar median. Warm-up rows remain `UNKNOWN`; unavailable inputs produce a neutral report. Swing evidence includes pivot and confirmation times, age, and ATR-normalized distance. The agent report is descriptive context, not an entry instruction.
+
+Run the agent on stored Parquet candles for the selected instrument and timeframes:
+
+```powershell
+.\.venv\Scripts\python.exe -m agents.market_cli --symbol XAUUSD --timeframes M5 M15 M30 H1 H4 --output data\analysis\market_agent_reports.json
+```
+
+Create a reproducible historical summary from stored candles and run a prefix-stability check for future-data leakage:
+
+```powershell
+.\.venv\Scripts\python.exe -m infrastructure.analysis.historical_evaluation --output data\analysis\market_intelligence_report.json
+```
+
+The report checks OHLC/time validity, warm-up coverage, regime and volatility counts, confirmed swing levels, interval gaps, and whether trailing features/regimes and already-confirmed swings stay unchanged when later rows are appended. This is a causality and data-coverage check; it does not claim predictive accuracy or profitability.
+
+## Phase 4 — Multi-agent development and News/Social Intelligence
+
+Each agent returns the shared schema-versioned `AgentReport`; reports include UTC time, instrument, timeframe, signal, confidence, evidence, and invalidation conditions. Missing, stale, or unsupported inputs produce explicit neutral reports or counts. The News and Social Intelligence Agent accepts recorded records from an upstream feed; no live provider API is connected.
+
+Input records must provide `source_type` (`news` or `social`), `source` (publisher/platform), a timezone-aware `published_at`, and a `headline` or `text`. Optional `instrument`/`instruments`, `id`, and `url` fields support relevance and attribution. The agent uses the bounded English lexicon `market-text-en-v1`, ignores stale, future, duplicate, malformed, or explicitly unrelated records, and reports source/time coverage. Social-only confidence is capped below the decision engine's directional threshold. Raw article/post text is not copied into reports.
+
+Analyze a JSON array of recorded items with:
+
+```powershell
+.\.venv\Scripts\python.exe -m agents.news_cli --input data\feeds\xauusd.json --instrument XAUUSD --timeframe H1
+```
+
+This deterministic text-sentiment report is descriptive. It does not establish news credibility, predictive accuracy, or profitability.
+
+### Risk Intelligence Agent
+
+`RiskAgent.review` requires a current equity/peak-equity snapshot plus spread and ATR. Its defaults veto drawdown at 10% and spread above 20% of ATR. Optional checks cover daily loss (3% default), planned per-trade risk (1% default, hard-capped at 2%), combined open plus proposed risk (3% default), free margin/margin level (300% minimum default), and whether the proposed stop is protective for the side. Missing optional snapshots are explicitly marked as not assessed during a general account review. If a proposed trade is supplied, daily-start equity, planned and open risk, margin, side, entry, protective stop, and timezone-aware account/market snapshot times (30-second freshness by default) must be complete; incomplete trade context fails closed. Malformed supplied snapshots also fail closed. Stale/future or cross-instrument input reports and upstream vetoes also block.
+
+Example from the application layer (values must come from a current, trusted account/market snapshot):
+
+```python
+from agents.risk import RiskAgent
+
+risk_report = RiskAgent().review(
+    reports, instrument="XAUUSD", timeframe="H1",
+    equity=account_equity, peak_equity=peak_equity, spread=current_spread, atr=current_atr,
+    daily_start_equity=daily_start_equity, planned_risk_fraction=0.005,
+    open_risk_fraction=0.01, free_margin=free_margin, margin_level=margin_level,
+    proposed_side="LONG", entry=entry_price, stop=stop_price,
+    account_snapshot_time=account_snapshot_time, market_snapshot_time=market_snapshot_time,
+)
+```
+
+The report is a veto/context signal and never places an order. The decision engine requires a fresh, non-directional risk report matching the requested instrument; MT5 execution remains disabled.
+
+### Strategy Selection Agent
+
+`StrategySelectionAgent` consumes the `MarketIntelligenceAgent` report and checks that instrument, timeframe, and timestamps match. It selects trend-following LONG/SHORT only when the market regime, technical report, and fresh non-veto risk report agree. A fresh directional predictive report can add confirmation; a strong opposing prediction returns FLAT. HIGH/UNKNOWN volatility, volatility transitions, stale or mismatched reports, and missing risk or technical confirmation all return FLAT. RANGE selects only `mean_reversion_research_only` with a FLAT signal; it does not claim a range-entry rule. The agent recommends a strategy candidate and never creates an order.
+
+### Scalping Agent
+
+`ScalpingAgent` detects a short-horizon M5 trend pullback/reclaim candidate from completed candles. It uses EMA(5/13), RSI(7), ATR(14), three-bar momentum, and a pullback/reclaim check. A directional report requires fresh matching M5 market, technical, and risk reports; a passing risk report with a current spread/ATR ≤0.08 and market snapshot age ≤30 seconds; a TREND_UP/TREND_DOWN regime; LOW/NORMAL volatility with no transition; and no strong opposing predictive report. Other timeframes, missing/stale context, and incomplete warm-up return FLAT.
+
+Pass only completed M5 bars (for MT5, the closed-bar history request) and the corresponding reports to `ScalpingAgent.analyze(...)`. It emits a strategy candidate report with the short-horizon evidence and invalidation conditions. This rule has not been shown profitable, and it does not set order size, place trades, or replace the central risk gate.
+
+```python
+from agents.strategy import StrategySelectionAgent
+
+strategy_report = StrategySelectionAgent().select(
+    market_report=market_report, technical_report=technical_report,
+    predictive_report=predictive_report, risk_report=risk_report,
+)
+```
+
+## Phase 5 — Central Executive Engine
+
+The central decision engine accepts validated `AgentReport` objects and returns a versioned `Decision` with action, instrument, timeframe, rationale, confidence, and contributing agents. Its default policy requires one fresh, non-directional, passing risk report; at least two distinct directional agents with confidence ≥0.55; and a weighted vote margin of at least 5%. Duplicate agent votes, ambiguous risk reports, invalid reports, ties, insufficient support, and risk vetoes return `NO_TRADE`. Votes are scoped to one instrument and timeframe. The report bundle can be a JSON array or an object with a `reports` array; each report uses the shared schema.
+
+Run the deterministic engine on a saved JSON report bundle:
+
+```powershell
+.\.venv\Scripts\python.exe -m core.decision_cli --input data\analysis\decision_reports.json --instrument XAUUSD --timeframe H1
+```
+
+Add `--explain` to request a concise explanation from the local Qwen model. Qwen must return JSON containing the exact already-computed action and a bounded explanation; invalid output or service failure leaves the deterministic decision untouched. The command only emits a decision report. It has no MT5 order-placement path.
+
+## Phase 6 — Predictive Machine Learning Intelligence
+
+Install the optional model packages in the project environment:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-modeling.txt
+```
+
+Train/evaluate XGBoost directional candidates and an unsupervised Gaussian HMM on stored candles:
+
+```powershell
+.\.venv\Scripts\python.exe -m infrastructure.modeling.train_cli --symbol XAUUSD --timeframes M5 M15 M30 H1 H4
+```
+
+The target is the direction of the close three candles ahead. Features use trailing observations only. Expanding walk-forward folds purge the target horizon; feature selection occurs inside each training fold, and Platt calibration uses a later holdout from that training fold. Reports compare calibrated probabilities to the training-prevalence baseline and record the dataset fingerprint, feature version, time ranges, metrics, acceptance criteria, and artifact paths. Artifacts, reports, and the model registry are written under the Git-ignored `data/models/phase6/` directory.
+
+To emit a latest-candle `AgentReport` from a saved XGBoost candidate, use its matching metadata sidecar:
+
+```powershell
+.\.venv\Scripts\python.exe -m agents.predictive_cli --model data\models\phase6\<model>.json --metadata data\models\phase6\<model>.json.metadata.json --symbol XAUUSD --timeframe H1 --allow-candidate-research
+```
+
+The predictive CLI returns `FLAT` unless the model version is active in the registry. Add `--allow-candidate-research` only to inspect an unpromoted research candidate. The validation gate requires at least 250 out-of-sample rows, balanced accuracy of at least 0.50, and a Brier score better than the prevalence baseline. No model is automatically promoted. In the 2026-12-01 saved-candle run, the M15 candidate met the numerical gate; M5, M30, H1, and H4 did not. M15 remains an unpromoted candidate pending independent/forward review and explicit operator approval. The HMM is registered as an exploratory regime model and cannot pass the predictive promotion gate on likelihood alone. Historical validation is not evidence of future performance or profitability.
 
 ## Local Qwen model
 
@@ -34,6 +142,16 @@ The required GGUF is 2,497,280,736 bytes (about 2.33 GiB), SHA-256 `2fde00ce69dd
 
 The historical collector uses the existing read-only MT5 connector. It requests completed candles only (`start_pos=1`) and has no order execution functionality.
 
+### Live agent inputs and demo-first evaluation
+
+`core.live_pipeline.LiveAgentPipeline` fetches live account/tick snapshots and completed MT5 bars for M5, M15, M30, H1, and H4, then runs the Technical, Market Intelligence, News/Social, Predictive, Risk, Strategy Selection, and M5 Scalping agents. It returns reports and executive decisions per timeframe; it does not place orders. Stale ticks/candles and missing portfolio-risk context fail closed. `RiskStateStore` persists the equity high-water and daily-start baseline in ignored local SQLite; `MT5PortfolioRiskSource` derives current open-position risk from broker positions and stop losses using MT5's account-currency profit calculator. Positions without a stop or with uncalculable risk count as unresolved and veto trading.
+
+The first risk-state observation is deliberately untrusted. Seed the baseline only from verified broker records by running `python -m infrastructure.execution.risk_state_cli --terminal-path "C:\Program Files\MetaTrader 5\terminal64.exe" --peak-equity <verified-peak> --daily-start-equity <verified-day-start> --source-note "broker statement ..."`. The tool checks the connected account is demo and asks for a typed confirmation; it sends no orders. Stored baselines are bound to a hashed account identifier. Then keep `python -m infrastructure.execution.risk_monitor_cli --terminal-path "C:\Program Files\MetaTrader 5\terminal64.exe"` running to sample equity and open risk. Sampling gaps over the configured limit or missing midnight coverage invalidate the baseline and veto trades. The local day uses Africa/Nairobi. `LiveAgentPipeline` uses this portfolio risk source by default; pass `risk_source=` only to inject a different monitor or a controlled test double.
+
+News/Social inputs are provided by `FMPNewsSource` and `XRecentSearchSource` in `infrastructure.feeds.news_social`. Set `FMP_API_KEY` and `X_BEARER_TOKEN` in a local `.env` (copy `.env.example`; never commit credentials). These feeds require provider accounts and endpoint access. No key is bundled. The combined source fails closed if either provider is unavailable, rather than silently treating a missing news or social feed as neutral. Verify data coverage, publication-time freshness, attribution, and repeated outputs before using the reports.
+
+The Predictive Agent receives the live bars, but emits a non-directional unavailable report unless its model is registered active. The current candidate is not promoted, so predictive votes remain excluded. A complete agent report bundle is not itself a trade plan: demo submission still requires an explicit stop, target, portfolio-risk snapshot, and separately armed demo-only gateway. The default stays disabled and no live-account order mode exists.
+
 Install the Parquet and test dependencies in the project virtual environment:
 
 ```powershell
@@ -52,6 +170,12 @@ Choose a symbol, timeframes and candle count with:
 .\.venv\Scripts\python.exe -m infrastructure.data.collect_history --symbol XAUUSD --timeframes M5 M15 H1 --count 5000
 ```
 
+Print a JSON data-quality summary (UTC coverage, duplicate count, and gap classifications) with `--quality-report`. For XAUUSD, the command loads `config/market_sessions_xauusd.json` by default. That calendar records the user-provided Africa/Nairobi schedule: open Monday 00:00 through Friday 23:59, closed over the weekend. The report separates candle slots during closed sessions from missing slots during open sessions; gaps that span both are labeled `mixed_closure_and_open_gap`. Override the default with `--sessions-file` when using another symbol or schedule. Session matching is a calendar comparison, not proof that every scheduled candle should exist; holidays and outages are not modeled. No absent candles are synthesized.
+
+To verify repeatability against the live terminal, use `--verify-repeat` (optionally with `--quality-report`). It collects each selected timeframe twice and succeeds only when the second upsert adds zero rows, the stored count stays constant, and the stored dataset remains unchanged. The command only reads market data and writes local Parquet/SQLite files.
+
+The MT5 initialization timeout defaults to 60,000 milliseconds. Change it with `--mt5-timeout`, for example `--mt5-timeout 120000` for two minutes. A longer timeout only waits longer; it will not fix an IPC pipe that never responds.
+
 Files are stored under `data/historical/symbol=<symbol>/timeframe=<timeframe>/candles.parquet`. Repeated collection merges by UTC candle-open time; a revised candle replaces the old record. Run tests without opening an MT5 session:
 
 ```powershell
@@ -60,4 +184,4 @@ Files are stored under `data/historical/symbol=<symbol>/timeframe=<timeframe>/ca
 
 The MT5 terminal must be running and logged in for live collection. If needed, pass `--terminal-path` with the terminal executable path. MT5 history availability depends on the broker terminal's downloaded history and configured chart history limits.
 
-Optional Phase 6 model dependencies are listed separately in `requirements-modeling.txt`; the project does not download model weights or train models during installation.
+Optional Phase 6 packages are listed separately in `requirements-modeling.txt`; installing the base environment does not train models or download model weights.

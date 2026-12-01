@@ -15,12 +15,12 @@ This is the project’s implementation plan and status record. Work proceeds pha
 | Phase | Status | Current checkpoint |
 |---|---|---|
 | 1. Desktop and AI infrastructure | Complete | Python 3.11.9, Ollama 0.40.19, and Qwen3 4B Instruct 2507 Q4_K_M are verified. The Python health/inference check passed on 2026-12-01. The GGUF stays in Downloads and is ignored by Git; setup checks its size and SHA-256 before building the configured Ollama model. Hardware details are in `HARDWARE_INVENTORY.md`. |
-| 2. Market data infrastructure | In progress | Read-only MT5 connector, UTC/OHLC validation, completed-candle collector, Parquet upsert storage, SQLite metadata, and DuckDB Parquet query support are present. No live collection has been run. DuckDB's native DLL is blocked by Windows application control, so its query test is skipped. |
-| 3. Market intelligence | In progress | Trailing EMA/RSI/ATR/realized-volatility indicators, confirmed swing points, support/resistance snapshots, and deterministic trend/volatility regimes are implemented. Historical evaluation and user-data validation remain. |
-| 4. Multi-agent development | In progress | Versioned `AgentReport` contract plus technical, market-intelligence, news boundary, predictive adapter, risk-veto, and strategy-selection agents are present. News sentiment is intentionally unimplemented until a validated analyzer/source is chosen. |
-| 5. Central decision engine | In progress | Deterministic consensus requires fresh reports and a risk report; a risk veto forces `NO_TRADE`. Ollama can produce a bounded explanation only; it cannot change the decision. The local explainer-to-Ollama path is verified; end-to-end orchestrator behavior with a live model remains to be verified. |
-| 6. Predictive intelligence | In progress | Expanding walk-forward splits, future-direction labels, training-only feature selection, optional XGBoost/HMM trainers, and approval-gated model metadata registry are present. Optional training packages are not installed; no model has been trained or promoted. |
-| 7. Trading execution | Gated; disabled | Position sizing and stop validation helpers plus a fail-closed execution placeholder are present. There are no order-placement methods. Reconciliation and kill-switch integration remain future work and execution must stay disabled. |
+| 2. Market data infrastructure | In progress | Collection, Parquet/SQLite/DuckDB storage, quality summaries, session-aware gap classification, and repeat verification are implemented. The user's Africa/Nairobi weekly calendar is in `config/market_sessions_xauusd.json`. A live repeat run added zero rows on its second pass for all five timeframes. The report still flags open-session missing slots: M5 113, M15 77, M30 78, H1 73, H4 0; these require review against terminal history before the collected dataset is accepted. |
+| 3. Market intelligence | Complete | `market-intel-v1` definitions cover trailing EMA/RSI/ATR/realized volatility, explicit warm-up labels, confirmed three-bar swings, support/resistance evidence, and deterministic trend/volatility regimes. The reproducible historical report passed OHLC/time validation and prefix-stability checks on all five saved XAUUSD timeframes. Data-gap counts are retained for review; the report does not claim predictive accuracy or profitability. |
+| 4. Multi-agent development | Complete; live feed adapters in progress | Technical, market-intelligence, News/Social Intelligence, predictive, risk, strategy-selection, and M5 Scalping agents independently emit schema-versioned reports. `core.live_pipeline` now gathers completed MT5 bars/account/tick context and builds all agent reports and per-timeframe executive decisions. FMP news and X recent-search adapters are implemented, but API credentials/access are not configured or verified. |
+| 5. Central decision engine | Complete | Validated JSON report boundary, instrument/timeframe-scoped consensus, duplicate-vote rejection, confidence/margin thresholds, mandatory matching risk report, explicit `NO_TRADE`, and report-bundle CLI are implemented. Qwen explanation output is schema-checked and cannot change the action. Local Qwen 0.40.19 / qwen3-trading:latest explanation verification passed on 2026-12-01. |
+| 6. Predictive intelligence | Complete | Reproducible XGBoost/HMM research pipeline, purged expanding walk-forward evaluation, fold-local feature selection, training-only probability calibration, prevalence baseline, versioned artifacts/registry, and latest-candle predictive reports are implemented and run on all five saved XAUUSD timeframes. The M15 XGBoost candidate met the numerical gate; the M5, M30, H1, and H4 candidates did not. No candidate has been promoted. |
+| 7. Trading execution | Implemented; gated and disabled | `TradingRuntime` connects validated agent reports to central decisions and paper recording. Persistent portfolio-risk state now tracks a verified equity peak and daily baseline, while the MT5 risk source calculates open-position stop risk in account currency; missing stops, stale sampling, missed midnight coverage, or unseeded history veto. A demo-only seed command requires broker-record values and typed confirmation, and a monitor command keeps the baseline current. The demo-only gateway still requires explicit enablement/operator approval, emergency-stop clearance, demo-account verification, and an explicit stop/target plan. FMP/X credentials are absent and the MT5 connection attempt did not return, so live feed credentials/account mode remain unverified. Gateway remains disabled; Phase 2 and Phase 8 gates remain open; no order was sent. |
 | 8. Backtesting and paper trading | In progress | Next-bar, one-bar simulation includes spread, slippage, and commissions; JSONL paper ledger is present. Multi-position portfolio behavior and regime-stratified forward validation remain. |
 | 9. Continuous learning | In progress | Rolling prediction outcome monitor and explicit model promotion gate are present. Automated retraining, drift policy, and rollback workflows remain unimplemented. |
 
@@ -41,43 +41,47 @@ This is the project’s implementation plan and status record. Work proceeds pha
 2. Collect completed XAUUSD candles for M5, M15, M30, H1, and H4.
 3. Validate required fields, positive finite prices, OHLC relationships, timestamps, and duplicate timestamps. Preserve UTC.
 4. Store candles as deduplicated Parquet and support historical reads.
-5. Distinguish normal market closures from missing observations before declaring timestamp gaps faulty.
-6. SQLite collection metadata/checkpoints and DuckDB historical queries are implemented; verify DuckDB runtime loading in the target Windows environment.
-7. Add data-quality summaries and a reproducible historical collection procedure.
+5. Classify gaps using the provided weekly session schedule: count slots inside open sessions separately from slots in the weekend closure, and label mixed gaps without hiding missing open-session bars. Never synthesize absent candles.
+6. SQLite collection metadata/checkpoints and DuckDB historical queries are implemented; DuckDB runtime loading and the native query test passed on this Windows installation on 2026-12-01.
+7. Use the JSON data-quality summary and `--verify-repeat` option as part of the reproducible historical collection procedure.
 
-**Exit criteria:** repeatable collection with no duplicate records, documented gap handling, tests using fake MT5 data, and a successful read-only collection from the user's terminal.
+**Exit criteria:** repeatable collection with no duplicate records, documented gap handling, tests using fake MT5 data, a successful read-only collection from the user's terminal, and a reusable data-quality summary.
 
 ## Phase 3 — Market intelligence
 
-1. Implement deterministic indicators with explicit warm-up and missing-value behavior.
-2. Analyze swing structure, support/resistance candidates, and trend context.
-3. Classify trend, range, and transition regimes using documented rules.
-4. Detect volatility levels and transitions.
-5. Evaluate classifications on historical data without look-ahead leakage.
+1. Implemented `market-intel-v1` trailing EMA(12/26), RSI(14), ATR(14), and 20-bar realized volatility with explicit warm-up behavior; the 20-bar realized-volatility window is distinct from the 30-bar regime statistics window.
+2. Implemented unique three-left/three-right swing confirmation and latest support/resistance snapshots; reports expose only confirmed levels with pivot/confirmation times, age, and ATR-normalized distance.
+3. Implemented deterministic range/trend/transition rules using normalized EMA spread and trailing ATR/close statistics.
+4. Implemented LOW/NORMAL/HIGH volatility labels, volatility-transition detection, and detailed versioned agent reports with signal rationale, invalidation, indicators, and nominal-interval gap counts.
+5. Added `agents.market_cli` for stored Parquet data and reproducible historical reports with data checks and a prefix-invariance audit for features, regimes, and confirmed swings. On 2026-12-01, all five saved XAUUSD timeframes passed OHLC/timestamp validation and prefix checks.
 
-**Exit criteria:** versioned feature definitions, reproducible historical reports, and tests covering boundary and warm-up cases.
+**Exit criteria:** met for the descriptive intelligence component. Historical evaluation validates causality and coverage, not predictive performance or profitability.
 
 ## Phase 4 — Multi-agent development
 
-Implement technical, news, market-intelligence, predictive, risk, and strategy-selection agents as independent modules. Every report uses a versioned schema containing timestamp, instrument, timeframe, analysis, signal, confidence, evidence, and invalidation conditions. Missing or stale input must be explicit.
+Implemented technical, news/social, market-intelligence, predictive, risk, strategy-selection, and scalping agents as independent modules. Each emits the versioned `AgentReport` contract with UTC timestamp, instrument, timeframe, signal, confidence, evidence, and invalidation conditions. `LiveAgentPipeline` gathers completed MT5 candles and account/quote snapshots and runs all seven roles per selected timeframe, including the M5 Scalping Agent. FMP news and X recent-search adapters normalize attributable, timestamped records; live use requires credentials and provider access in local configuration. The predictive report remains unavailable/non-directional unless an active registry model is supplied. The M5 agent detects completed-bar pullback/reclaim setups and fails closed outside M5, during transitions/high volatility, on conflicts, or without risk freshness evidence. Agents recommend only; only central decisions can be routed to the separate demo gateway.
 
-**Exit criteria:** each agent can run independently on recorded inputs and emit schema-valid reports; news sources and timestamps are attributable.
+**Exit criteria:** met for independent execution on recorded inputs, schema-valid reports, attributable news/social sources and timestamps, and tests for missing/stale/untrusted inputs, risk vetoes, strategy conflicts, regime/volatility no-trade cases, and M5 scalping setup filters. Live feed acquisition is a separate provider integration.
 
 ## Phase 5 — Central decision engine
 
-Connect Qwen as a constrained orchestrator over validated reports. Produce schema-validated decisions, resolve disagreements with documented rules, enforce a risk veto, and make no-trade an explicit output. The LLM cannot call MT5 trading functions.
+Implemented `DecisionEngine`, `DecisionOrchestrator`, and `core.decision_cli` for serialized agent reports. Inputs are schema-validated, scoped to one instrument/timeframe, and limited to one vote per known agent. The default consensus requires at least two distinct fresh directional agents at confidence ≥0.55 and a 5% weighted vote margin. A single fresh, non-directional, passing risk report is mandatory; ties, duplicate votes, malformed reports, insufficient support, stale risk, and vetoes produce `NO_TRADE`. Decisions carry the selected timeframe.
 
-**Exit criteria:** deterministic decision policy tests, malformed/stale input handling, conflict cases, risk-veto cases, and no-trade cases.
+The optional Qwen explanation is requested only after the deterministic decision is fixed. The response must be valid JSON, echo the exact action, and include a bounded explanation; a mismatch or service failure cannot modify the action. The local Ollama/Qwen health and inference check passed on 2026-12-01. The CLI only emits a decision; it has no trading gateway.
+
+**Exit criteria:** met for deterministic decisions, malformed/stale input handling, conflict and duplicate-vote cases, mandatory risk veto, explicit no-trade behavior, report-bundle execution, and validated local-model explanations.
 
 ## Phase 6 — Predictive intelligence
 
-Train XGBoost and HMM models on time-ordered data. Prevent leakage in features and labels, perform feature selection only within training folds, use walk-forward validation, calibrate probabilities, and register dataset/feature/training/validation metadata for every model version.
+Implemented `predictive-features-v1` trailing returns, volatility, indicator, candle, and volume features with a three-candle future-direction target. Expanding walk-forward folds purge the label horizon; feature ranking is fit only on each fold’s training segment, then XGBoost probabilities are calibrated on a later training-only holdout. Out-of-sample metrics are compared with a prevalence baseline. A Gaussian HMM is trained as an unsupervised regime candidate. Dataset fingerprints, features, time ranges, model settings, fold metrics, acceptance criteria, and artifact paths are recorded in the ignored local model registry. `agents.predictive_cli` emits the latest-candle report from a saved XGBoost model.
 
-**Exit criteria:** reproducible training and evaluation, baseline comparisons, model registry entries, and promotion criteria defined before model promotion.
+Acceptance criteria are fixed before promotion: at least 250 out-of-sample rows, balanced accuracy of at least 0.50, and Brier score better than the prevalence baseline. Candidates that fail remain unpromoted; no automatic promotion is allowed. On 2026-12-01 the experiments ran on all five saved XAUUSD timeframes. M15 met the numeric thresholds (441 out-of-sample rows, 0.521 balanced accuracy, 0.2584 Brier versus 0.2590 prevalence baseline); M5, M30, H1, and H4 did not. The M15 candidate remains unpromoted pending independent/forward review and explicit operator approval. The HMM remains exploratory and ineligible for predictive promotion.
+
+**Exit criteria:** reproducible training/evaluation, baseline comparisons, candidate registry records, latest-candle report generation, and documented promotion criteria are implemented. This completes the research-pipeline component, not evidence that a profitable or promotion-ready model exists.
 
 ## Phase 7 — Trading execution
 
-Only after Phases 2–6 and Phase 8's required simulation gates are reviewed, implement an isolated MT5 execution gateway with position sizing, stop-loss validation, order reconciliation, idempotency, audit logs, and a tested emergency shutdown. Default state is disabled. Intelligence and Qwen never receive unrestricted order-placement access.
+An isolated MT5 demo-only gateway and paper-first `TradingRuntime` are implemented. The gateway requires deliberate configuration, explicit operator approval, a cleared emergency-stop setting, current portfolio risk context, and a confirmed MT5 demo account. The default state is disabled, and there is no live mode. Agent reports and Qwen explanations cannot call MT5 directly; only the deterministic executive decision can be routed. Before any execution trial, review Phase 2's open-session data gaps and Phase 8's cost-inclusive backtest/forward-paper gates, then add position/order reconciliation and demonstrate the emergency shutdown. No broker order was sent during implementation or verification.
 
 **Exit criteria:** gateway safety tests, demo-only configuration, explicit operator enablement, and emergency shutdown demonstrated before any execution trial.
 
@@ -95,11 +99,10 @@ Track agent/model quality, detect degradation, retrain only from validated datas
 
 ## Immediate next work
 
-1. Push the LFS model only after confirming the GitHub repository owner's plan supports a 2.33 GiB individual file; otherwise select a smaller GGUF.
-2. Run a read-only MT5 collection into ignored local data, then verify DuckDB on this Windows installation.
-3. Validate indicators, regimes, and the baseline backtest on the collected dataset before training or paper evaluation.
-4. Install optional modeling dependencies only when ready to train; keep MT5 order execution disabled.
+1. Review the quality report using `config/market_sessions_xauusd.json`; investigate missing candle slots that fall inside the supplied open sessions, including mixed weekend/open gaps.
+2. Review central decisions on recorded report bundles; keep MT5 order execution disabled.
+3. Review Phase 6 candidate reports before any promotion decision; collect more representative data and reassess the target/features if predictive candidates are needed.
 
 ## Current test checkpoint
 
-The offline suite currently reports **29 passed, 1 skipped**. The skipped test is the DuckDB native query test because Windows application control blocks its native extension. These tests use synthetic candles and do not validate live broker data or strategy profitability.
+The offline suite currently reports **63 passed, 0 skipped**. Phase 3 agent report and causality checks, Phase 4 agent contracts, risk snapshot/limit vetoes, strategy-selection context and conflict cases, M5 scalping confirmation/spread/volatility filters, central-engine consensus and Qwen explanation constraints, news/social attribution, freshness and untrusted-input handling, DuckDB, and data-repeatability checks pass. These tests use synthetic candles and do not validate live broker data or strategy profitability.

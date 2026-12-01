@@ -79,8 +79,16 @@ class MT5Connector:
                 initialized = mt5.initialize(**kwargs)
 
             if not initialized:
+                error = mt5.last_error()
+                if isinstance(error, tuple) and error and error[0] == -10003:
+                    raise MT5ConnectionError(
+                        "MT5 initialization failed (-10003: IPC initialization/connect failure). "
+                        "Confirm the MT5 terminal is installed and running, pass its exact terminal64.exe "
+                        "path with --terminal-path if needed, and ensure Python and MT5 have matching architecture. "
+                        f"MT5 details: {error}"
+                    )
                 raise MT5ConnectionError(
-                    f"MT5 initialization failed: {mt5.last_error()}"
+                    f"MT5 initialization failed: {error}"
                 )
 
             terminal = mt5.terminal_info()
@@ -171,6 +179,9 @@ class MT5Connector:
             "balance": account.balance,
             "equity": account.equity,
             "margin_free": account.margin_free,
+            # An unused account has no margin denominator; represent this as a
+            # finite high margin level for the project's strict finite checks.
+            "margin_level": account.margin_level if account.margin > 0 else 1_000_000_000.0,
         }
 
     def discover_gold_symbols(self) -> list[str]:
