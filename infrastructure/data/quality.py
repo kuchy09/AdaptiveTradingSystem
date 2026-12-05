@@ -63,11 +63,54 @@ def _is_scheduled_open(timestamp, schedule) -> bool:
     return False
 
 
+def _missing_interval_segments(absent, schedule, interval) -> list[dict]:
+    """Group absent candle slots into contiguous open/closed calendar spans."""
+    if not len(absent):
+        return []
+    if schedule is None:
+        return [{
+            "from_utc": absent[0].isoformat(),
+            "to_utc_exclusive": (absent[-1] + interval).isoformat(),
+            "from_local": None,
+            "to_local_exclusive": None,
+            "missing_slots": len(absent),
+            "session_status": "unclassified",
+        }]
+
+    timezone, _ = schedule
+    segments = []
+    start = previous = absent[0]
+    is_open = _is_scheduled_open(start, schedule)
+
+    def append_segment(segment_start, last_slot, scheduled_open):
+        end = last_slot + interval
+        segments.append({
+            "from_utc": segment_start.isoformat(),
+            "to_utc_exclusive": end.isoformat(),
+            "from_local": segment_start.to_pydatetime().astimezone(timezone).isoformat(),
+            "to_local_exclusive": end.to_pydatetime().astimezone(timezone).isoformat(),
+            "missing_slots": int((last_slot - segment_start) / interval) + 1,
+            "session_status": "scheduled_open" if scheduled_open else "scheduled_closed",
+        })
+
+    for timestamp in absent[1:]:
+        slot_open = _is_scheduled_open(timestamp, schedule)
+        if slot_open != is_open:
+            append_segment(start, previous, is_open)
+            start = timestamp
+            is_open = slot_open
+        previous = timestamp
+    append_segment(start, previous, is_open)
+    return segments
+
+
 def summarize_data_quality(frame: pd.DataFrame, timeframe: str, session_schedule: dict | None = None) -> dict:
     """Summarize candle coverage and gaps without treating weekends as faults.
 
     The supplied weekly schedule divides each gap into closed-session slots
-    and missing open-session slots. No calendar is inferred when none is given.
+    and missing open-session slots. Each gap exposes contiguous missing
+    intervals in UTC and the schedule's local timezone. No calendar is inferred
+    when none is given.
     """
     if timeframe not in TIMEFRAME_MINUTES:
         raise ValueError(f"Unsupported timeframe: {timeframe}")
@@ -92,6 +135,7 @@ def summarize_data_quality(frame: pd.DataFrame, timeframe: str, session_schedule
         if delta <= interval:
             continue
         absent = pd.date_range(previous + interval, current, freq=interval, inclusive="left")
+        segments = _missing_interval_segments(absent, schedule, interval)
         if schedule is None:
             open_missing = closed_missing = None
             classification = "unclassified_gap"
@@ -112,6 +156,7 @@ def summarize_data_quality(frame: pd.DataFrame, timeframe: str, session_schedule
             "missing_slots_during_open_sessions": open_missing,
             "slots_during_closed_sessions": closed_missing,
             "classification": classification,
+            "missing_intervals": segments,
         })
     closure_count = sum(gap["classification"] == "likely_market_closure" for gap in gaps)
     mixed_count = sum(gap["classification"] == "mixed_closure_and_open_gap" for gap in gaps)

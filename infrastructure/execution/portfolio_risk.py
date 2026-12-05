@@ -105,27 +105,43 @@ class OpenRiskResult:
     fraction: float
     position_count: int
     unresolved_positions: int
+    missing_stop_positions: int = 0
+    calculation_failed_positions: int = 0
 
 
 def calculate_open_risk_fraction(positions, *, equity, calc_profit):
     """Calculate stop-loss risk in account currency; unresolved positions veto."""
-    if equity <= 0:
+    try:
+        equity = float(equity)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("equity must be positive and finite") from exc
+    if not math.isfinite(equity) or equity <= 0:
         raise ValueError("equity must be positive")
     total = 0.0
-    unresolved = 0
+    missing_stop = calculation_failed = 0
     for position in positions:
-        stop = float(position.get("stop_loss") or 0)
+        try:
+            stop = float(position.get("stop_loss") or 0)
+        except (TypeError, ValueError, OverflowError):
+            stop = 0.0
         if stop <= 0:
-            unresolved += 1
+            missing_stop += 1
             continue
-        pnl_at_stop = calc_profit(position, stop)
-        if pnl_at_stop is None:
-            unresolved += 1
+        try:
+            pnl_at_stop = calc_profit(position, stop)
+            pnl_at_stop = float(pnl_at_stop) if pnl_at_stop is not None else None
+        except Exception:
+            calculation_failed += 1
             continue
-        total += max(0.0, -float(pnl_at_stop))
+        if pnl_at_stop is None or not math.isfinite(pnl_at_stop):
+            calculation_failed += 1
+            continue
+        total += max(0.0, -pnl_at_stop)
+    unresolved = missing_stop + calculation_failed
     if unresolved:
-        return OpenRiskResult(1.0, len(positions), unresolved)
-    return OpenRiskResult(total / equity, len(positions), 0)
+        # 1.0 is an internal veto sentinel, not a measured exposure estimate.
+        return OpenRiskResult(1.0, len(positions), unresolved, missing_stop, calculation_failed)
+    return OpenRiskResult(total / equity, len(positions), 0, 0, 0)
 
 
 def account_fingerprint(server, login):
@@ -168,4 +184,6 @@ class MT5PortfolioRiskSource:
         return {**baseline, "equity": float(account.equity), "open_risk_fraction": exposure.fraction,
                 "open_positions": exposure.position_count,
                 "unresolved_positions": exposure.unresolved_positions,
+                "missing_stop_positions": exposure.missing_stop_positions,
+                "calculation_failed_positions": exposure.calculation_failed_positions,
                 "daily_start_equity": baseline["daily_start_equity"]}

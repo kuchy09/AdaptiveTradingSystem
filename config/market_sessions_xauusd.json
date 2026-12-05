@@ -1,10 +1,10 @@
 {
   "timezone": "Africa/Nairobi",
   "sessions": [
-    {"day": "Mon", "open": "00:00", "close": "23:59"},
-    {"day": "Tue", "open": "00:00", "close": "23:59"},
-    {"day": "Wed", "open": "00:00", "close": "23:59"},
-    {"day": "Thu", "open": "00:00", "close": "23:59"},
-    {"day": "Fri", "open": "00:00", "close": "23:59"}
+    {"day": "Mon", "open": "00:00", "close": "00:00"},
+    {"day": "Tue", "open": "00:00", "close": "00:00"},
+    {"day": "Wed", "open": "00:00", "close": "00:00"},
+    {"day": "Thu", "open": "00:00", "close": "00:00"},
+    {"day": "Fri", "open": "00:00", "close": "00:00"}
   ]
 }

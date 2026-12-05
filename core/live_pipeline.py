@@ -9,23 +9,29 @@ from agents import (MarketIntelligenceAgent, NewsSocialIntelligenceAgent,
                     StrategySelectionAgent, TechnicalAgent)
 from agents._base import make_report
 from core.orchestrator import DecisionOrchestrator
+from infrastructure.feeds import configured_news_social_source
+from infrastructure.feeds import BLSPublicDataSource, OfficialEconomicCalendarSource
 from infrastructure.execution.portfolio_risk import MT5PortfolioRiskSource, RiskStateStore
 
 
 class LiveAgentPipeline:
     """Run every project agent on completed MT5 candles and live account data.
 
-    News/social input providers are injected and must be configured. Portfolio
+    News/social input providers can be injected; otherwise public RSS and
+    GDELT news are used, with X social added only when its token is configured. Portfolio
     A persistent ``risk_source`` supplies verified baselines and broker-derived
     open exposure by default. Untrusted or unresolved risk becomes an explicit veto.
     """
 
     TIMEFRAMES = ("M5", "M15", "M30", "H1", "H4")
 
-    def __init__(self, connector, *, news_source, predictive_model=None,
-                 risk_source=None, technical=None, market=None, risk=None, strategy=None, scalping=None):
+    def __init__(self, connector, *, news_source=None, predictive_model=None,
+                 risk_source=None, technical=None, market=None, risk=None, strategy=None, scalping=None,
+                 economic_calendar_source=None, economic_data_source=None):
         self.connector = connector
-        self.news_source = news_source
+        self.news_source = news_source if news_source is not None else configured_news_social_source()
+        self.economic_calendar_source = economic_calendar_source or OfficialEconomicCalendarSource()
+        self.economic_data_source = economic_data_source or BLSPublicDataSource()
         self.predictive_model = predictive_model
         self.risk_source = risk_source or MT5PortfolioRiskSource(connector, RiskStateStore())
         self.technical = technical or TechnicalAgent()
@@ -55,6 +61,8 @@ class LiveAgentPipeline:
         if abs((now.astimezone(timezone.utc) - tick["time"]).total_seconds()) > 30:
             raise RuntimeError("MT5 quote is stale; live report generation aborted")
         news_items = self.news_source.fetch(instrument)
+        economic_calendar = self.economic_calendar_source.fetch()
+        economic_data = self.economic_data_source.fetch()
         frames = {tf: self.connector.get_candles(instrument, timeframe=tf, count=candle_count, start_pos=1)
                   for tf in timeframes}
         reports = []
@@ -110,7 +118,8 @@ class LiveAgentPipeline:
             decisions[tf] = self.orchestrator.evaluate(items, instrument, now=now, timeframe=tf)["decision"]
         return {"instrument": instrument, "timestamp": now, "account": account,
                 "tick": tick, "reports_by_timeframe": per_timeframe, "reports": reports,
-                "decisions": decisions}
+                "decisions": decisions, "economic_calendar": economic_calendar,
+                "economic_data": economic_data}
 
     def run_and_route(self, runtime, *, instrument="XAUUSD", timeframes=None,
                       risk_state=None, mode="paper", plans=None, simulated_prices=None,
