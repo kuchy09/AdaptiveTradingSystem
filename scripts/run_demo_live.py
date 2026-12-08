@@ -348,6 +348,8 @@ def main(argv=None):
         risk_max_total_risk_fraction=args.max_total_risk_fraction,
         decision_min_supporting_agents=1 if args.multi_position_scalping else 2,
     )
+    if args.multi_position_scalping:
+        runtime.orchestrator = pipeline.orchestrator
     profit_manager = DemoProfitManager(api=mt5, magic=gateway.config.magic)
     enabled_timeframes = SCALPING_TIMEFRAMES if args.scalping_only else TIMEFRAMES
     args.demo_orders_sent = 0

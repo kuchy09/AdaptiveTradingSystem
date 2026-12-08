@@ -5,6 +5,8 @@ from types import SimpleNamespace
 import pytest
 
 from agents._base import make_report
+from core.decision import DecisionEngine
+from core.orchestrator import DecisionOrchestrator
 from core.trading_runtime import TradingRuntime
 from infrastructure.backtesting.paper import PaperLedger
 from infrastructure.execution.safety import (
@@ -138,3 +140,32 @@ def test_runtime_does_not_route_no_trade_or_allow_live_mode(tmp_path):
     assert result["execution"]["status"] == "NOT_ROUTED"
     with pytest.raises(ValueError, match="mode"):
         runtime.process([], instrument="XAUUSD", timeframe="M5", mode="live")
+
+
+def test_runtime_routes_scalping_only_consensus_when_configured_for_single_agent():
+    now = make_report("risk", "XAUUSD", "M1", "FLAT", .8, "risk passed").timestamp
+
+    class RecordingGateway:
+        def __init__(self):
+            self.decision = None
+
+        def submit(self, decision, **_kwargs):
+            self.decision = decision
+            return {"status": "ACCEPTED"}
+
+    gateway = RecordingGateway()
+    runtime = TradingRuntime(
+        orchestrator=DecisionOrchestrator(DecisionEngine(min_supporting_agents=1)),
+        execution_gateway=gateway,
+    )
+    reports = [
+        make_report("scalping", "XAUUSD", "M1", "SHORT", .56, "validated setup", timestamp=now),
+        make_report("risk", "XAUUSD", "M1", "FLAT", .8, "risk passed", timestamp=now),
+    ]
+    result = runtime.process(
+        reports, instrument="XAUUSD", timeframe="M1", mode="demo",
+        plan={"risk_fraction": .0025}, atr=1.0, idempotency_key="scalp-demo", now=now,
+    )
+    assert result["decision"].action == "SHORT"
+    assert result["execution"]["status"] == "ACCEPTED"
+    assert gateway.decision["action"] == "SHORT"
