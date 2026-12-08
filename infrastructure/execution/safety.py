@@ -90,7 +90,9 @@ class ExecutionGateway:
         if info is None or tick is None:
             raise RuntimeError("MT5 did not provide symbol metadata and a current quote")
         from datetime import datetime, timezone
-        tick_time = datetime.fromtimestamp(float(tick.time), tz=timezone.utc)
+        from infrastructure.mt5_connector import mt5_epoch_to_utc
+        server_name = str(getattr(account, "server", "") or "")
+        tick_time = mt5_epoch_to_utc(tick.time, server_name=server_name)
         tick_age = (datetime.now(timezone.utc) - tick_time).total_seconds()
         if tick_age > 10 or tick_age < -2:
             raise ExecutionDisabledError("MT5 quote is stale or future-dated")

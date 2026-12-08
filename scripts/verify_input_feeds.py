@@ -29,7 +29,7 @@ def _utc(value):
 
 
 def _provider_status(name, source, *, probe, instrument):
-    optional = name == "X"
+    optional = name in {"GDELT", "X"}
     configured = True if name == "GDELT" else bool(source.configured) if name == "RSS" else bool(source.bearer_token)
     result = {"configured": configured, "optional": optional,
               "probed": bool(probe and configured)}

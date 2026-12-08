@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+import os
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import MetaTrader5 as mt5
@@ -44,6 +45,45 @@ CANDLE_COLUMNS = [
 ]
 
 
+def _nth_weekday(year: int, month: int, weekday: int, occurrence: int) -> int:
+    """Day of the requested weekday occurrence; Monday is zero."""
+    first = datetime(year, month, 1).weekday()
+    return 1 + (weekday - first) % 7 + 7 * (occurrence - 1)
+
+
+def pepperstone_server_epoch_to_utc(value: float) -> datetime:
+    """Convert Pepperstone's server-wall-clock epoch to UTC.
+
+    Pepperstone documents server time as GMT+2 in US standard time and GMT+3
+    during US daylight time. The connected terminal's samples are encoded as
+    if those server wall-clock values were UTC, so interpret the wall time
+    using the broker's seasonal offset before exposing it to UTC consumers.
+    """
+    server_wall = datetime.fromtimestamp(float(value), tz=timezone.utc).replace(tzinfo=None)
+    dst_start = datetime(server_wall.year, 3, _nth_weekday(server_wall.year, 3, 6, 2)).date()
+    dst_end = datetime(server_wall.year, 11, _nth_weekday(server_wall.year, 11, 6, 1)).date()
+    offset_hours = 3 if dst_start <= server_wall.date() < dst_end else 2
+    return (server_wall - timedelta(hours=offset_hours)).replace(tzinfo=timezone.utc)
+
+
+def mt5_epoch_to_utc(value: float, *, server_name: str = "", mode: str | None = None) -> datetime:
+    """Normalize an MT5 epoch according to explicit mode or broker identity.
+
+    MT5's documented default is UTC. Auto mode only applies Pepperstone's
+    server offset when the connected account's server name identifies it.
+    Set MT5_TIMESTAMP_MODE=utc to override, or =pepperstone to force it.
+    """
+    selected = (mode or os.getenv("MT5_TIMESTAMP_MODE", "auto")).strip().casefold()
+    if selected not in {"auto", "utc", "pepperstone"}:
+        raise ValueError("MT5_TIMESTAMP_MODE must be auto, utc, or pepperstone")
+    use_pepperstone = selected == "pepperstone" or (
+        selected == "auto" and "pepperstone" in (server_name or "").casefold()
+    )
+    if use_pepperstone:
+        return pepperstone_server_epoch_to_utc(value)
+    return datetime.fromtimestamp(float(value), tz=timezone.utc)
+
+
 class MT5Connector:
     """
     Read-only MetaTrader 5 market-data connector.
@@ -60,6 +100,10 @@ class MT5Connector:
         self.terminal_path = terminal_path
         self.timeout = timeout
         self.connected = False
+
+    def _timestamp_server_name(self) -> str:
+        account = mt5.account_info()
+        return str(getattr(account, "server", "") or "")
 
     def connect(self) -> bool:
         """Initialize MT5 and verify terminal connectivity."""
@@ -254,10 +298,7 @@ class MT5Connector:
                 f"Cannot retrieve tick for {symbol}: {mt5.last_error()}"
             )
 
-        timestamp = datetime.fromtimestamp(
-            tick.time,
-            tz=timezone.utc,
-        )
+        timestamp = mt5_epoch_to_utc(tick.time, server_name=self._timestamp_server_name())
 
         return {
             "symbol": symbol,
@@ -331,11 +372,16 @@ class MT5Connector:
 
         frame = frame[CANDLE_COLUMNS].copy()
 
-        frame["time"] = pd.to_datetime(
-            frame["time"],
-            unit="s",
-            utc=True,
-        )
+        server_name = self._timestamp_server_name()
+        timestamp_mode = os.getenv("MT5_TIMESTAMP_MODE", "auto").strip().casefold()
+        if timestamp_mode == "pepperstone" or (
+            timestamp_mode == "auto" and "pepperstone" in server_name.casefold()
+        ):
+            frame["time"] = frame["time"].map(pepperstone_server_epoch_to_utc)
+        elif timestamp_mode == "utc" or timestamp_mode == "auto":
+            frame["time"] = pd.to_datetime(frame["time"], unit="s", utc=True)
+        else:
+            raise ValueError("MT5_TIMESTAMP_MODE must be auto, utc, or pepperstone")
 
         frame = frame.sort_values("time").reset_index(drop=True)
 

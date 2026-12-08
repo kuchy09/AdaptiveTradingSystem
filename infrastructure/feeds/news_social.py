@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 from html import unescape
@@ -166,15 +168,24 @@ class GDELTNewsSource:
     """Recent XAUUSD-relevant headlines from the public, no-key GDELT DOC API."""
 
     endpoint = "https://api.gdeltproject.org/api/v2/doc/doc"
-    default_query = '(gold OR XAUUSD OR bullion OR "precious metal" OR "Federal Reserve" OR inflation OR "interest rate" OR dollar)'
+    default_query = '(gold OR bullion OR XAUUSD OR "Federal Reserve")'
+    _request_lock = threading.Lock()
+    _last_request_at = 0.0
 
-    def __init__(self, *, timeout=12, limit=100, query=None, timespan="1d"):
+    def __init__(self, *, timeout=20, limit=25, query=None, timespan="6h"):
         self.timeout = timeout
         self.limit = min(max(int(limit), 1), 250)
         self.query = query or self.default_query
         self.timespan = timespan
 
     def fetch(self, instrument="XAUUSD"):
+        # GDELT asks clients to keep DOC API traffic below one request per
+        # five seconds. Serialize calls made by this process and leave margin.
+        with self._request_lock:
+            elapsed = time.monotonic() - type(self)._last_request_at
+            if elapsed < 5.1:
+                time.sleep(5.1 - elapsed)
+            type(self)._last_request_at = time.monotonic()
         params = urlencode({
             "query": self.query,
             "mode": "artlist",
@@ -183,7 +194,10 @@ class GDELTNewsSource:
             "sort": "datedesc",
             "timespan": self.timespan,
         })
-        payload = _get_json(f"{self.endpoint}?{params}", timeout=self.timeout)
+        payload = _get_json(
+            f"{self.endpoint}?{params}", timeout=self.timeout,
+            retry_429_after_seconds=5.1,
+        )
         articles = payload.get("articles", []) if isinstance(payload, dict) else None
         if not isinstance(articles, list):
             raise FeedError("GDELT returned an unexpected article-list response")
@@ -240,15 +254,23 @@ def _credential(name):
     return None
 
 
-def _get_json(url, *, headers=None, timeout=8):
+def _get_json(url, *, headers=None, timeout=8, retry_429_after_seconds=0):
     request = Request(url, headers={"User-Agent": "AdaptiveTradingSystem/1.0", **(headers or {})})
-    try:
-        with urlopen(request, timeout=timeout) as response:
-            payload = json.loads(response.read(2_000_001))
-    except HTTPError as exc:
-        raise FeedError(f"Feed request failed: HTTP {exc.code}") from exc
-    except (URLError, TimeoutError, json.JSONDecodeError) as exc:
-        raise FeedError(f"Feed request failed: {type(exc).__name__}") from exc
+    attempt = 0
+    while True:
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                payload = json.loads(response.read(2_000_001))
+            break
+        except HTTPError as exc:
+            if exc.code == 429 and attempt == 0 and retry_429_after_seconds > 0:
+                attempt += 1
+                exc.close()
+                time.sleep(retry_429_after_seconds)
+                continue
+            raise FeedError(f"Feed request failed: HTTP {exc.code}") from exc
+        except (URLError, TimeoutError, json.JSONDecodeError) as exc:
+            raise FeedError(f"Feed request failed: {type(exc).__name__}") from exc
     if not isinstance(payload, (dict, list)):
         raise FeedError("Feed returned an unexpected payload")
     return payload
