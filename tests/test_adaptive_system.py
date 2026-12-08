@@ -162,6 +162,18 @@ def test_scalping_agent_emits_m5_pullback_reclaim_candidate_with_full_context():
     assert "scalping" in decision.contributing_agents
 
 
+def test_scalping_agent_emits_m1_pullback_reclaim_candidate_with_matching_context():
+    now = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+    market, technical, risk, _ = scalping_context(now, timeframe="M1")
+    result = ScalpingAgent().analyze(
+        scalping_candles(timeframe="M1"), timeframe="M1", market_report=market,
+        technical_report=technical, risk_report=risk, now=now,
+    )
+    assert result.signal == "LONG"
+    assert result.timeframe == "M1"
+    assert "M1 trend pullback/reclaim" in result.summary
+
+
 def test_scalping_agent_fails_closed_on_unsafe_context_and_spread():
     now = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
     cases = [
@@ -198,7 +210,7 @@ def test_scalping_agent_rejects_non_m5_frames_conflicts_and_weak_history():
         technical_report=technical, risk_report=risk, now=now,
     )
     assert wrong_timeframe.signal == "FLAT"
-    assert "scalping_requires_M5" in wrong_timeframe.evidence
+    assert "scalping_requires_M1_or_M5" in wrong_timeframe.evidence
 
     insufficient = agent.analyze(
         scalping_candles().iloc[:20], market_report=market,
@@ -218,7 +230,7 @@ def market_regime_report(regime, *, signal=None, volatility="NORMAL", transition
     )
 
 
-def scalping_candles():
+def scalping_candles(*, timeframe="M5"):
     close = list(100 + np.arange(60) * 0.05)
     start = close[-1]
     close.extend([start - 0.2, start - 0.4])
@@ -226,35 +238,37 @@ def scalping_candles():
     close.extend([pullback_low + step * 0.03 for step in range(1, 5)])
     n = len(close)
     return pd.DataFrame({
-        "time": pd.date_range("2026-01-01", periods=n, freq="5min", tz="UTC"),
+        "time": pd.date_range("2026-01-01", periods=n,
+                               freq="1min" if timeframe == "M1" else "5min", tz="UTC"),
         "open": close, "high": np.asarray(close) + 0.15,
         "low": np.asarray(close) - 0.15, "close": close,
         "tick_volume": 100, "spread": 1, "real_volume": 0,
     })
 
 
-def scalping_context(now, *, regime="TREND_UP", volatility="NORMAL", transition=False,
+def scalping_context(now, *, timeframe="M5", regime="TREND_UP", volatility="NORMAL", transition=False,
                      market_signal=None, technical_signal=None, risk_veto=False,
                      spread_to_atr=0.03, market_age=1.0, predictive_signal=None):
     market = AgentReport(
-        "market_intelligence", "XAUUSD", "M5", now,
+        "market_intelligence", "XAUUSD", timeframe, now,
         market_signal or ("LONG" if regime == "TREND_UP" else "SHORT" if regime == "TREND_DOWN" else "FLAT"),
-        0.7, "M5 market context",
+        0.7, f"{timeframe} market context",
         evidence=(f"regime={regime}", f"volatility_regime={volatility}", f"volatility_transition={transition}"),
     )
     technical = AgentReport(
-        "technical", "XAUUSD", "M5", now,
+        "technical", "XAUUSD", timeframe, now,
         technical_signal or ("LONG" if regime == "TREND_UP" else "SHORT" if regime == "TREND_DOWN" else "FLAT"),
-        0.7, "M5 technical context",
+        0.7, f"{timeframe} technical context",
     )
     risk = AgentReport(
-        "risk", "XAUUSD", "M5", now, "FLAT", 0.8, "Risk pass" if not risk_veto else "Risk veto",
+        "risk", "XAUUSD", timeframe, now, "FLAT", 0.8, "Risk pass" if not risk_veto else "Risk veto",
         evidence=(f"spread_to_atr={spread_to_atr}", f"market_snapshot_age_seconds={market_age}"),
         veto=risk_veto,
     )
     prediction = None
     if predictive_signal:
-        prediction = AgentReport("predictive", "XAUUSD", "M5", now, predictive_signal, 0.7, "M5 prediction")
+        prediction = AgentReport("predictive", "XAUUSD", timeframe, now, predictive_signal, 0.7,
+                                 f"{timeframe} prediction")
     return market, technical, risk, prediction
 
 

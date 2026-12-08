@@ -1,4 +1,4 @@
-"""M5 scalping setup detector; emits a candidate report and never places orders."""
+"""M1/M5 scalping setup detector; emits candidate reports and never places orders."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from infrastructure.analysis.indicators import add_indicators
 
 
 class ScalpingAgent:
-    """Detect a short-horizon trend pullback/reclaim setup on completed M5 bars.
+    """Detect a short-horizon trend pullback/reclaim setup on completed M1 or M5 bars.
 
     A directional setup requires aligned market and technical reports, a fresh
     risk pass with low spread/ATR, and a short EMA reclaim with momentum. This
@@ -21,8 +21,8 @@ class ScalpingAgent:
     """
 
     agent_id = "scalping"
-    timeframe = "M5"
-    feature_definition_version = "scalping-m5-v1"
+    timeframes = ("M1", "M5")
+    feature_definition_version = "scalping-m1-m5-v2"
 
     def __init__(self, *, max_spread_to_atr=0.08, max_market_snapshot_age_seconds=30,
                  max_report_age_seconds=600, min_history_bars=40):
@@ -54,14 +54,14 @@ class ScalpingAgent:
     ):
         if not isinstance(instrument, str) or not instrument.strip() or not isinstance(timeframe, str) or not timeframe.strip():
             safe_instrument = instrument if isinstance(instrument, str) and instrument.strip() else "XAUUSD"
-            safe_timeframe = timeframe if isinstance(timeframe, str) and timeframe.strip() else self.timeframe
+            safe_timeframe = timeframe if isinstance(timeframe, str) and timeframe.strip() else "M1"
             return self._flat(safe_instrument, safe_timeframe, "invalid_scalping_context")
         if now is None:
             now = utc_now()
         if not isinstance(now, datetime) or now.tzinfo is None:
             return self._flat(instrument, timeframe, "invalid_review_timestamp")
-        if timeframe != self.timeframe:
-            return self._flat(instrument, timeframe, "scalping_requires_M5")
+        if timeframe not in self.timeframes:
+            return self._flat(instrument, timeframe, "scalping_requires_M1_or_M5")
 
         for name, report, agent_id in (
             ("market", market_report, "market_intelligence"),
@@ -159,9 +159,9 @@ class ScalpingAgent:
         ]
         return make_report(
             self.agent_id, instrument, timeframe, signal, score,
-            f"M5 trend pullback/reclaim setup detected for {signal}; candidate only, not an order.",
+            f"{timeframe} trend pullback/reclaim setup detected for {signal}; candidate only, not an order.",
             evidence=evidence,
-            invalidation=("Next completed M5 candle breaks the reclaim", "Trend regime changes",
+            invalidation=(f"Next completed {timeframe} candle breaks the reclaim", "Trend regime changes",
                           "Risk veto, spread limit, or volatility filter fails"),
             timestamp=now,
         )
@@ -203,5 +203,5 @@ class ScalpingAgent:
         return make_report(
             self.agent_id, instrument, timeframe, "FLAT", 0.0,
             f"No scalping setup selected: {reason}.", evidence=evidence,
-            invalidation=("Required fresh M5 market, technical, and risk conditions pass",),
+            invalidation=("Required fresh matching-timeframe market, technical, and risk conditions pass",),
         )

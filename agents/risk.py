@@ -239,7 +239,12 @@ class RiskAgent:
                 continue
             age = (now.astimezone(snapshot_time.tzinfo) - snapshot_time).total_seconds()
             if age < 0:
-                reasons.append(f"future_{name}_snapshot")
+                # MT5 timestamps quotes to whole seconds and its server clock
+                # can lead the local UTC clock by a fraction of a second.
+                if age >= -2.0:
+                    evidence.append(f"{name}_snapshot_clock_skew_seconds={-age:.3f}")
+                else:
+                    reasons.append(f"future_{name}_snapshot")
             elif age > max_age:
                 reasons.append(f"stale_{name}_snapshot")
             else:

@@ -23,7 +23,7 @@ class LiveAgentPipeline:
     open exposure by default. Untrusted or unresolved risk becomes an explicit veto.
     """
 
-    TIMEFRAMES = ("M5", "M15", "M30", "H1", "H4")
+    TIMEFRAMES = ("M1", "M5", "M15", "M30", "H1", "H4")
 
     def __init__(self, connector, *, news_source=None, predictive_model=None,
                  risk_source=None, technical=None, market=None, risk=None, strategy=None, scalping=None,
@@ -45,19 +45,23 @@ class LiveAgentPipeline:
 
     def run_once(self, *, instrument="XAUUSD", timeframes=None, risk_state=None,
                  now=None, candle_count=500):
-        now = now or datetime.now(timezone.utc)
+        supplied_now = now
         timeframes = tuple(timeframes or self.TIMEFRAMES)
         if not timeframes or any(tf not in self.TIMEFRAMES for tf in timeframes):
             raise ValueError("Unsupported or empty live timeframe selection")
         if not self.connector.connected:
             self.connector.connect()
+        account = self.connector.get_account_status()
+        tick = self.connector.get_tick(instrument)
+        # MT5 timestamps quotes when its terminal processes the request. Capture
+        # the comparison time immediately afterward so a valid subsecond-newer
+        # quote is not mislabeled as coming from the future.
+        now = supplied_now or datetime.now(timezone.utc)
         if risk_state is None and self.risk_source is not None:
             risk_state = self.risk_source.snapshot(now=now)
         required = {"peak_equity", "daily_start_equity", "open_risk_fraction", "trusted"}
         if not isinstance(risk_state, dict) or required - risk_state.keys():
             raise ValueError("Risk state must include verified peak/daily equity, open risk, and trusted status")
-        account = self.connector.get_account_status()
-        tick = self.connector.get_tick(instrument)
         if abs((now.astimezone(timezone.utc) - tick["time"]).total_seconds()) > 30:
             raise RuntimeError("MT5 quote is stale; live report generation aborted")
         news_items = self.news_source.fetch(instrument)
@@ -69,8 +73,8 @@ class LiveAgentPipeline:
         per_timeframe = {}
         decisions = {}
         for tf, candles in frames.items():
-            technical = self.technical.analyze(candles, instrument, tf)
-            market = self.market.analyze(candles, instrument, tf)
+            technical = self.technical.analyze(candles, instrument, tf, now=now)
+            market = self.market.analyze(candles, instrument, tf, now=now)
             atr = self._evidence_number(market, "atr")
             if atr is None:
                 # Market agent represents missing ATR as an evidence label; fail closed.
@@ -88,7 +92,7 @@ class LiveAgentPipeline:
                     open_risk_fraction=risk_state["open_risk_fraction"], free_margin=account["margin_free"],
                     margin_level=account.get("margin_level", 0), account_snapshot_time=now,
                     market_snapshot_time=tick["time"], now=now)
-            interval_minutes = {"M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240}[tf]
+            interval_minutes = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240}[tf]
             last_bar_time = candles.iloc[-1]["time"].to_pydatetime()
             bar_age = (now.astimezone(timezone.utc) - last_bar_time.astimezone(timezone.utc)).total_seconds()
             if bar_age < 0 or bar_age > interval_minutes * 60 * 3:
@@ -102,13 +106,13 @@ class LiveAgentPipeline:
                     evidence=("untrusted_portfolio_baseline" if not risk_state["trusted"] else "unresolved_open_position_risk",),
                     veto=True, timestamp=now)
             news = self.news.analyze(news_items, instrument, tf, now=now)
-            predictive = self._predict(candles, instrument, tf)
+            predictive = self._predict(candles, instrument, tf, now=now)
             selected = self.strategy.select(
                 instrument=instrument, timeframe=tf, market_report=market,
                 technical_report=technical, predictive_report=predictive,
                 risk_report=risk_report, now=now)
             items = [technical, market, news, predictive, risk_report, selected]
-            if tf == "M5":
+            if tf in self.scalping.timeframes:
                 items.append(self.scalping.analyze(
                     candles, instrument=instrument, timeframe=tf,
                     market_report=market, technical_report=technical,
@@ -146,13 +150,21 @@ class LiveAgentPipeline:
         bundle["routes"] = routed
         return bundle
 
-    def _predict(self, candles, instrument, timeframe):
+    def _predict(self, candles, instrument, timeframe, *, now=None):
         if self.predictive_model is None:
-            return self.predictive.analyze_prediction(instrument=instrument, timeframe=timeframe)
+            return self.predictive.analyze_prediction(instrument=instrument, timeframe=timeframe, now=now)
+        if "model_path" not in self.predictive_model:
+            model = self.predictive_model.get(timeframe)
+            if model is None:
+                return self.predictive.analyze_prediction(
+                    instrument=instrument, timeframe=timeframe, now=now,
+                )
+        else:
+            model = self.predictive_model
         return self.predictive.predict_latest(
-            candles, model_path=self.predictive_model["model_path"],
-            metadata_path=self.predictive_model["metadata_path"],
-            instrument=instrument, timeframe=timeframe)
+            candles, model_path=model["model_path"],
+            metadata_path=model["metadata_path"],
+            instrument=instrument, timeframe=timeframe, now=now)
 
     @staticmethod
     def _evidence_number(report, key):

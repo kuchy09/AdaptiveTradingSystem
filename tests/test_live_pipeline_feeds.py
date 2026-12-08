@@ -53,7 +53,12 @@ class FakeLiveConnector:
         return {"bid": 2000, "ask": 2000.1, "spread": .1, "time": self.now}
 
     def get_candles(self, *_a, **_k):
-        return self.candles
+        timeframe = _k.get("timeframe", "M5")
+        interval = {"M1": 1, "M5": 5}.get(timeframe, 5)
+        frame = self.candles.copy()
+        end = self.now.replace(tzinfo=None) - pd.Timedelta(minutes=interval)
+        frame["time"] = pd.date_range(end=end, periods=len(frame), freq=f"{interval}min").tz_localize("UTC")
+        return frame
 
 
 class FakeNews:
@@ -77,3 +82,9 @@ def test_live_pipeline_runs_all_agent_roles_on_live_snapshot():
     assert {"technical", "market_intelligence", "news_social", "predictive", "risk",
             "strategy_selection", "scalping"} <= ids
     assert output["decisions"]["M5"].action in {"LONG", "SHORT", "NO_TRADE"}
+
+    m1_output = pipeline.run_once(timeframes=("M1",), now=now,
+                                  risk_state={"peak_equity": 10000, "daily_start_equity": 10000,
+                                              "open_risk_fraction": 0, "trusted": True})
+    assert any(report.agent_id == "scalping" and report.timeframe == "M1"
+               for report in m1_output["reports_by_timeframe"]["M1"])

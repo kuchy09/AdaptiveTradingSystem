@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pandas as pd
+from datetime import datetime
 
 from agents._base import make_report
 from infrastructure.analysis.indicators import add_indicators
@@ -13,11 +14,11 @@ from infrastructure.analysis.structure import confirmed_swings, latest_levels
 class TechnicalAgent:
     agent_id = "technical"
 
-    def analyze(self, candles, instrument="XAUUSD", timeframe="H1"):
+    def analyze(self, candles, instrument="XAUUSD", timeframe="H1", now: datetime | None = None):
         frame = add_indicators(candles)
         last = frame.iloc[-1]
         if any(pd.isna(last[name]) for name in ("ema_fast", "ema_slow", "rsi", "atr")):
-            return make_report(self.agent_id, instrument, timeframe, "FLAT", 0.0, "Indicator warm-up is incomplete.", evidence=("insufficient_history",))
+            return make_report(self.agent_id, instrument, timeframe, "FLAT", 0.0, "Indicator warm-up is incomplete.", evidence=("insufficient_history",), timestamp=now)
         long = last.ema_fast > last.ema_slow and 50 <= last.rsi < 70
         short = last.ema_fast < last.ema_slow and 30 < last.rsi <= 50
         signal = "LONG" if long else "SHORT" if short else "FLAT"
@@ -28,6 +29,7 @@ class TechnicalAgent:
             f"Trailing EMA alignment and RSI produced {signal}.",
             evidence=(f"ema_fast={last.ema_fast:.5f}", f"ema_slow={last.ema_slow:.5f}", f"rsi={last.rsi:.2f}", f"atr={last.atr:.5f}"),
             invalidation=("EMA alignment changes", "RSI leaves the supporting range"),
+            timestamp=now,
         )
 
 
@@ -52,7 +54,7 @@ class MarketIntelligenceAgent:
         self.swing_left = swing_left
         self.swing_right = swing_right
 
-    def analyze(self, candles, instrument="XAUUSD", timeframe="H1"):
+    def analyze(self, candles, instrument="XAUUSD", timeframe="H1", now: datetime | None = None):
         frame = classify_regime(
             candles,
             trend_threshold=self.trend_threshold,
@@ -127,4 +129,5 @@ class MarketIntelligenceAgent:
             f"{self.feature_definition_version} context at {current_time.isoformat()}: {regime}; volatility {volatility}. This is descriptive market context, not an entry instruction.",
             evidence=evidence,
             invalidation=("Trailing regime classification changes", "Confirmed support or resistance is broken", "Input candle history is revised"),
+            timestamp=now,
         )

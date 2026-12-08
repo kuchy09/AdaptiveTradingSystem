@@ -84,6 +84,23 @@ def test_demo_gateway_prechecks_sizes_and_journals(tmp_path):
     assert len(api.sent) == 1
 
 
+def test_demo_gateway_keeps_order_comment_within_mt5_limit(tmp_path):
+    api = FakeMT5()
+    gateway = ExecutionGateway(
+        DemoExecutionConfig(enabled=True, operator_approved=True, emergency_stop=False),
+        api=api, journal_path=tmp_path / "orders.sqlite3",
+    )
+    gateway.submit(
+        {"action": "SHORT", "instrument": "XAUUSD"},
+        plan={"risk_fraction": .005, "stop": 2001.0, "target": 1998.0,
+              "risk_context": {"peak_equity": 10000, "daily_start_equity": 10000,
+                               "open_risk_fraction": 0}},
+        atr=2.0,
+        idempotency_key="execution-smoke:XAUUSD:M1:2026-12-08T18:00:00Z",
+    )
+    assert len(api.sent[0]["comment"]) == 30
+
+
 def test_gateway_refuses_live_account_and_failed_precheck(tmp_path):
     config = DemoExecutionConfig(enabled=True, operator_approved=True, emergency_stop=False)
     args = dict(plan={"risk_fraction": .005, "stop": 1999.0, "target": 2002.0,

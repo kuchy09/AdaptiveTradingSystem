@@ -113,6 +113,15 @@ class ExecutionGateway:
             raise ExecutionDisabledError("Current portfolio risk context is required")
         from agents.risk import RiskAgent
         now = datetime.now(timezone.utc)
+        margin_level = getattr(account, "margin_level", None)
+        used_margin = getattr(account, "margin", None)
+        # MT5 commonly reports a zero margin level while no margin is in use.
+        # Treat that state as unbounded only when broker margin is also zero.
+        if (isinstance(margin_level, (int, float)) and math.isfinite(float(margin_level))
+                and float(margin_level) == 0
+                and isinstance(used_margin, (int, float)) and math.isfinite(float(used_margin))
+                and float(used_margin) == 0):
+            margin_level = 1_000_000_000.0
         risk_report = RiskAgent().review(
             reports=[r for r in reports if getattr(r, "agent_id", None) != "risk"],
             instrument=symbol, timeframe=decision.get("timeframe") or "M5",
@@ -120,9 +129,10 @@ class ExecutionGateway:
             spread=float(tick.ask) - float(tick.bid), atr=float(atr),
             daily_start_equity=context.get("daily_start_equity"),
             planned_risk_fraction=risk_fraction,
+            max_trade_risk_fraction=min(self.config.max_risk_fraction, 0.02),
             open_risk_fraction=context.get("open_risk_fraction"),
             free_margin=getattr(account, "margin_free", None),
-            margin_level=getattr(account, "margin_level", None),
+            margin_level=margin_level,
             proposed_side=side, entry=entry, stop=stop,
             account_snapshot_time=now, market_snapshot_time=now, now=now,
         )
@@ -139,15 +149,23 @@ class ExecutionGateway:
             "type": api.ORDER_TYPE_BUY if side == "LONG" else api.ORDER_TYPE_SELL,
             "price": entry, "sl": stop, "tp": target,
             "deviation": self.config.deviation_points, "magic": self.config.magic,
-            "comment": str(idempotency_key)[:31], "type_time": api.ORDER_TIME_GTC,
+            # MT5's Python bridge rejects a 31-character comment on this broker.
+            "comment": str(idempotency_key)[:30], "type_time": api.ORDER_TIME_GTC,
             "type_filling": filling,
         }
         self._journal_begin(idempotency_key, decision, request)
         try:
             checked = api.order_check(request)
             if checked is None or getattr(checked, "retcode", None) != 0:
-                self._journal_finish(idempotency_key, "REJECTED", repr(checked))
-                raise ExecutionDisabledError("Broker precheck rejected the order")
+                details = repr(checked)
+                if checked is None:
+                    last_error = getattr(api, "last_error", None)
+                    if callable(last_error):
+                        details += f"; last_error={last_error()!r}"
+                else:
+                    details += f"; comment={getattr(checked, 'comment', None)!r}"
+                self._journal_finish(idempotency_key, "REJECTED", details)
+                raise ExecutionDisabledError(f"Broker precheck rejected the order: {details}")
             result = api.order_send(request)
             code = getattr(result, "retcode", None)
             accepted = {api.TRADE_RETCODE_DONE, api.TRADE_RETCODE_PLACED, api.TRADE_RETCODE_DONE_PARTIAL}
