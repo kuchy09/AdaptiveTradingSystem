@@ -100,7 +100,9 @@ def test_demo_gateway_keeps_order_comment_within_mt5_limit(tmp_path):
         atr=2.0,
         idempotency_key="execution-smoke:XAUUSD:M1:2026-12-08T18:00:00Z",
     )
-    assert len(api.sent[0]["comment"]) == 30
+    comment = api.sent[0]["comment"]
+    assert len(comment) == 27
+    assert comment.isascii() and comment.isalnum()
 
 
 def test_gateway_refuses_live_account_and_failed_precheck(tmp_path):

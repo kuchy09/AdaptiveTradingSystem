@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import hashlib
 from dataclasses import dataclass
 
 
@@ -151,8 +152,10 @@ class ExecutionGateway:
             "type": api.ORDER_TYPE_BUY if side == "LONG" else api.ORDER_TYPE_SELL,
             "price": entry, "sl": stop, "tp": target,
             "deviation": self.config.deviation_points, "magic": self.config.magic,
-            # MT5's Python bridge rejects a 31-character comment on this broker.
-            "comment": str(idempotency_key)[:30], "type_time": api.ORDER_TIME_GTC,
+            # Keep comments short ASCII tokens: this broker rejects punctuation
+            # and overlength values in the MT5 Python bridge.
+            "comment": "ATS" + hashlib.sha256(str(idempotency_key).encode("utf-8")).hexdigest()[:24],
+            "type_time": api.ORDER_TIME_GTC,
             "type_filling": filling,
         }
         self._journal_begin(idempotency_key, decision, request)
