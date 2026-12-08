@@ -41,6 +41,7 @@ class DemoExecutionConfig:
     emergency_stop: bool = True
     allowed_symbols: tuple[str, ...] = ("XAUUSD",)
     max_risk_fraction: float = 0.01
+    max_total_risk_fraction: float = 0.03
     max_spread_to_atr: float = 0.08
     deviation_points: int = 20
     magic: int = 735021
@@ -131,6 +132,7 @@ class ExecutionGateway:
             planned_risk_fraction=risk_fraction,
             max_trade_risk_fraction=min(self.config.max_risk_fraction, 0.02),
             open_risk_fraction=context.get("open_risk_fraction"),
+            max_total_risk_fraction=self.config.max_total_risk_fraction,
             free_margin=getattr(account, "margin_free", None),
             margin_level=margin_level,
             proposed_side=side, entry=entry, stop=stop,

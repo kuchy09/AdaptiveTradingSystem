@@ -8,6 +8,7 @@ from agents import (MarketIntelligenceAgent, NewsSocialIntelligenceAgent,
                     PredictiveAgent, RiskAgent, ScalpingAgent,
                     StrategySelectionAgent, TechnicalAgent)
 from agents._base import make_report
+from core.decision import DecisionEngine
 from core.orchestrator import DecisionOrchestrator
 from infrastructure.feeds import configured_news_social_source
 from infrastructure.feeds import BLSPublicDataSource, OfficialEconomicCalendarSource
@@ -27,7 +28,8 @@ class LiveAgentPipeline:
 
     def __init__(self, connector, *, news_source=None, predictive_model=None,
                  risk_source=None, technical=None, market=None, risk=None, strategy=None, scalping=None,
-                 economic_calendar_source=None, economic_data_source=None):
+                 economic_calendar_source=None, economic_data_source=None,
+                 risk_max_total_risk_fraction=0.03, decision_min_supporting_agents=2):
         self.connector = connector
         self.news_source = news_source if news_source is not None else configured_news_social_source()
         self.economic_calendar_source = economic_calendar_source or OfficialEconomicCalendarSource()
@@ -37,11 +39,14 @@ class LiveAgentPipeline:
         self.technical = technical or TechnicalAgent()
         self.market = market or MarketIntelligenceAgent()
         self.risk = risk or RiskAgent()
+        self.risk_max_total_risk_fraction = risk_max_total_risk_fraction
         self.strategy = strategy or StrategySelectionAgent()
         self.scalping = scalping or ScalpingAgent()
         self.news = NewsSocialIntelligenceAgent()
         self.predictive = PredictiveAgent()
-        self.orchestrator = DecisionOrchestrator()
+        self.orchestrator = DecisionOrchestrator(
+            DecisionEngine(min_supporting_agents=decision_min_supporting_agents),
+        )
 
     def run_once(self, *, instrument="XAUUSD", timeframes=None, risk_state=None,
                  now=None, candle_count=500):
@@ -82,14 +87,18 @@ class LiveAgentPipeline:
                     reports=(), instrument=instrument, timeframe=tf, equity=account["equity"],
                     peak_equity=risk_state["peak_equity"], spread=tick["spread"], atr=0,
                     daily_start_equity=risk_state["daily_start_equity"],
-                    open_risk_fraction=risk_state["open_risk_fraction"], free_margin=account["margin_free"],
+                    open_risk_fraction=risk_state["open_risk_fraction"],
+                    max_total_risk_fraction=self.risk_max_total_risk_fraction,
+                    free_margin=account["margin_free"],
                     account_snapshot_time=now, market_snapshot_time=tick["time"], now=now)
             else:
                 risk_report = self.risk.review(
                     reports=(), instrument=instrument, timeframe=tf, equity=account["equity"],
                     peak_equity=risk_state["peak_equity"], spread=tick["spread"], atr=atr,
                     daily_start_equity=risk_state["daily_start_equity"],
-                    open_risk_fraction=risk_state["open_risk_fraction"], free_margin=account["margin_free"],
+                    open_risk_fraction=risk_state["open_risk_fraction"],
+                    max_total_risk_fraction=self.risk_max_total_risk_fraction,
+                    free_margin=account["margin_free"],
                     margin_level=account.get("margin_level", 0), account_snapshot_time=now,
                     market_snapshot_time=tick["time"], now=now)
             interval_minutes = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240}[tf]

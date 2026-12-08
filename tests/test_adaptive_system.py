@@ -174,6 +174,51 @@ def test_scalping_agent_emits_m1_pullback_reclaim_candidate_with_matching_contex
     assert "M1 trend pullback/reclaim" in result.summary
 
 
+def test_scalping_agent_allows_explicit_demo_range_momentum_candidate():
+    now = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+    market, technical, risk, _ = scalping_context(
+        now, regime="RANGE", market_signal="FLAT", technical_signal="LONG",
+    )
+    technical = AgentReport(
+        technical.agent_id, technical.instrument, technical.timeframe, now,
+        technical.signal, 0.52, technical.summary,
+    )
+    result = ScalpingAgent(allow_range_signals=True, max_spread_to_atr=0.20).analyze(
+        scalping_candles(), market_report=market, technical_report=technical,
+        risk_report=risk, now=now,
+    )
+    assert result.signal == "LONG"
+    assert "strategy=range_momentum_demo" in result.evidence
+
+
+def test_scalping_agent_allows_confirmed_range_bounce_without_technical_direction():
+    now = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+    market, technical, risk, _ = scalping_context(
+        now, regime="RANGE", market_signal="FLAT", technical_signal="FLAT",
+    )
+    frame = scalping_candles()
+    frame.loc[frame.index[-1], "open"] = frame.close.iloc[-1] - 0.02
+    market = AgentReport(
+        market.agent_id, market.instrument, market.timeframe, now, "FLAT", 0.7,
+        market.summary,
+        evidence=("regime=RANGE", "volatility_regime=NORMAL", "volatility_transition=False",
+                  f"support={frame.close.iloc[-1]}", "support_distance_atr=+0.000",
+                  "resistance=unavailable", "resistance_distance_atr=unavailable"),
+    )
+    result = ScalpingAgent(allow_range_signals=True, max_spread_to_atr=0.20).analyze(
+        frame, market_report=market, technical_report=technical,
+        risk_report=risk, now=now,
+    )
+    assert result.signal == "LONG"
+    assert "strategy=range_reversal_demo" in result.evidence
+    assert "entry_confirmation=completed_rejection_candle" in result.evidence
+    decision = DecisionEngine(min_supporting_agents=1).decide(
+        [result, technical, market, risk], "XAUUSD", now=now, timeframe="M5",
+    )
+    assert decision.action == "LONG"
+    assert decision.contributing_agents == ("scalping",)
+
+
 def test_scalping_agent_fails_closed_on_unsafe_context_and_spread():
     now = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
     cases = [

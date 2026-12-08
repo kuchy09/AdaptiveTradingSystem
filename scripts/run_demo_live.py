@@ -13,6 +13,8 @@ from core.live_pipeline import LiveAgentPipeline
 from core.trading_runtime import TradingRuntime
 from infrastructure.execution.safety import DemoExecutionConfig, ExecutionGateway
 from infrastructure.execution.safety import ExecutionDisabledError
+from infrastructure.execution.position_manager import DemoProfitManager
+from agents.scalping import ScalpingAgent
 from infrastructure.modeling.registry import ModelRegistry
 from infrastructure.mt5_connector import MT5Connector, mt5
 
@@ -95,6 +97,15 @@ def _run_cycle(*, connector, pipeline, runtime, args, timeframe):
     reports = bundle["reports_by_timeframe"][timeframe]
     market_report = next(report for report in reports if report.agent_id == "market_intelligence")
     decision = bundle["decisions"][timeframe]
+    execution_reports = reports
+    if args.multi_position_scalping:
+        # This trial evaluates the scalper specifically. A lone Technical or
+        # Predictive vote must not accidentally become a scalping order.
+        execution_reports = [report for report in reports
+                             if report.agent_id in {"scalping", "risk"}]
+        decision = pipeline.orchestrator.decision_engine.decide(
+            execution_reports, args.symbol, now=bundle["timestamp"], timeframe=timeframe,
+        )
     record = {
         "timestamp_utc": bundle["timestamp"].isoformat(),
         "completed_candle_utc": candle_key,
@@ -126,8 +137,15 @@ def _run_cycle(*, connector, pipeline, runtime, args, timeframe):
     positions = mt5.positions_get(symbol=args.symbol)
     if positions is None:
         raise RuntimeError("MT5 could not read open positions")
-    if positions:
+    if positions and not args.multi_position_scalping:
         record["execution"] = "SKIPPED_EXISTING_POSITION"
+        record["open_positions"] = len(positions)
+        print(json.dumps(record, separators=(",", ":")), flush=True)
+        return candle_key
+    open_slots = (max(0, args.max_open_positions - len(positions))
+                  if args.multi_position_scalping else 1)
+    if open_slots == 0:
+        record["execution"] = "MAX_OPEN_POSITIONS_REACHED"
         record["open_positions"] = len(positions)
         print(json.dumps(record, separators=(",", ":")), flush=True)
         return candle_key
@@ -140,6 +158,60 @@ def _run_cycle(*, connector, pipeline, runtime, args, timeframe):
     atr = _evidence_number(market_report, "atr")
     if atr is None:
         record["execution"] = "BLOCKED_ATR_UNAVAILABLE"
+        print(json.dumps(record, separators=(",", ":")), flush=True)
+        return candle_key
+
+    if args.multi_position_scalping:
+        remaining_order_slots = max(0, args.max_demo_orders - args.demo_orders_sent)
+        batch_size = min(open_slots, remaining_order_slots)
+        batch = []
+        for batch_index in range(batch_size):
+            live_risk = pipeline.risk_source.snapshot(now=datetime.now(timezone.utc))
+            if not live_risk.get("trusted") or live_risk.get("unresolved_positions", 0):
+                batch.append({"status": "BLOCKED_RISK_STATE"})
+                break
+            live_account = connector.get_account_status()
+            plan = _trade_plan(
+                connector=connector, symbol=args.symbol, side=decision.action, atr=atr,
+                risk_state=live_risk, risk_fraction=args.risk_fraction,
+                stop_atr_multiple=args.stop_atr_multiple, reward_risk=args.reward_risk,
+                equity=live_account["equity"],
+            )
+            minimum_risk = plan.pop("minimum_volume_risk_fraction")
+            if minimum_risk > MAX_DEMO_RISK_FRACTION:
+                batch.append({"status": "BLOCKED_MINIMUM_VOLUME_EXCEEDS_DEMO_RISK_CAP",
+                              "minimum_volume_risk_fraction": round(minimum_risk, 6)})
+                break
+            effective_risk = min(MAX_DEMO_RISK_FRACTION,
+                                 max(args.risk_fraction, minimum_risk * 1.001))
+            plan["risk_fraction"] = effective_risk
+            try:
+                result = runtime.process(
+                    execution_reports, instrument=args.symbol, timeframe=timeframe, mode="demo", plan=plan,
+                    atr=atr,
+                    idempotency_key=(f"{args.symbol}:{timeframe}:{candle_key}:batch{batch_index}:"
+                                     f"{time.time_ns()}"),
+                    now=bundle["timestamp"],
+                )
+            except (ExecutionDisabledError, ValueError) as exc:
+                batch.append({"status": "BLOCKED_EXECUTION_GATE",
+                              "reason": f"{type(exc).__name__}: {exc}"})
+                break
+            execution = result.get("execution", {})
+            if execution.get("status") != "ACCEPTED":
+                batch.append({"status": execution.get("status", "UNKNOWN")})
+                break
+            args.demo_orders_sent += 1
+            batch.append({"status": "ACCEPTED", "side": decision.action,
+                          "volume": execution.get("volume"), "order": execution.get("order"),
+                          "deal": execution.get("deal"), "risk_fraction": round(effective_risk, 6),
+                          "stop": plan["stop"], "target": plan["target"]})
+        accepted = sum(item.get("status") == "ACCEPTED" for item in batch)
+        record["execution"] = "BATCH_ACCEPTED" if accepted == batch_size and batch_size else (
+            "PARTIAL_BATCH" if accepted else (batch[0]["status"] if batch else "NO_CAPACITY"))
+        record["open_positions_before"] = len(positions)
+        record["batch_requested"] = batch_size
+        record["batch_results"] = batch
         print(json.dumps(record, separators=(",", ":")), flush=True)
         return candle_key
 
@@ -168,7 +240,7 @@ def _run_cycle(*, connector, pipeline, runtime, args, timeframe):
     record["risk_budget_adjusted_for_broker_minimum"] = effective_risk_fraction > args.risk_fraction
     try:
         result = runtime.process(
-            reports, instrument=args.symbol, timeframe=timeframe, mode="demo", plan=plan,
+            execution_reports, instrument=args.symbol, timeframe=timeframe, mode="demo", plan=plan,
             atr=atr, idempotency_key=f"{args.symbol}:{timeframe}:{candle_key}",
             now=bundle["timestamp"],
         )
@@ -203,11 +275,33 @@ def main(argv=None):
     parser.add_argument("--once", action="store_true", help="Run one decision cycle for each enabled timeframe and exit")
     parser.add_argument("--scalping-only", action="store_true",
                         help="Run M1 and M5 scalping cycles only; skip M15 predictive trading")
+    parser.add_argument("--multi-position-scalping", action="store_true",
+                        help="Enable bounded M1/M5 demo scalping batches and profit exits")
+    parser.add_argument("--max-open-positions", type=int, choices=(6, 7, 8), default=6,
+                        help="Maximum XAUUSD positions to keep open in a demo scalping batch")
+    parser.add_argument("--profit-exit-threshold", type=float, default=0.0,
+                        help="Close managed positions when net floating profit exceeds this account-currency amount")
+    parser.add_argument("--max-total-risk-fraction", type=float, default=None,
+                        help="Aggregate demo risk budget; multi-position mode defaults to 10%%")
     parser.add_argument("--max-runtime-seconds", type=int, default=600,
                         help="Stop a continuous demo run after this many seconds (default: 600)")
-    parser.add_argument("--max-demo-orders", type=int, default=1,
-                        help="Stop after this many accepted demo orders (default: 1)")
+    parser.add_argument("--max-demo-orders", type=int, default=None,
+                        help="Stop after this many accepted demo orders (defaults to 1, or 2 position batches)")
+    parser.add_argument("--poll-seconds", type=float, default=5.0,
+                        help="Seconds between profit checks and candle scans (default: 5)")
     args = parser.parse_args(argv)
+    if args.multi_position_scalping:
+        args.scalping_only = True
+        if args.max_demo_orders is None:
+            args.max_demo_orders = args.max_open_positions * 2
+        if args.max_total_risk_fraction is None:
+            args.max_total_risk_fraction = 0.10
+        if args.once:
+            parser.error("--multi-position-scalping requires a bounded continuous run, not --once")
+    elif args.max_total_risk_fraction is None:
+        args.max_total_risk_fraction = 0.03
+    if args.max_demo_orders is None:
+        args.max_demo_orders = 1
     if not args.arm_demo:
         parser.error("--arm-demo is required; this runner never offers live-account execution")
     if not math.isfinite(args.risk_fraction) or not 0 < args.risk_fraction <= MAX_DEMO_RISK_FRACTION:
@@ -220,22 +314,41 @@ def main(argv=None):
         parser.error("--candle-count must be at least 100")
     if not isinstance(args.max_runtime_seconds, int) or not 1 <= args.max_runtime_seconds <= 3600:
         parser.error("--max-runtime-seconds must be between 1 and 3600")
-    if not isinstance(args.max_demo_orders, int) or not 1 <= args.max_demo_orders <= 5:
-        parser.error("--max-demo-orders must be between 1 and 5")
+    if (not math.isfinite(args.max_total_risk_fraction)
+            or not 0 < args.max_total_risk_fraction <= 0.25):
+        parser.error("--max-total-risk-fraction must be in (0, 0.25]")
+    if (isinstance(args.profit_exit_threshold, bool)
+            or not math.isfinite(args.profit_exit_threshold) or args.profit_exit_threshold < 0):
+        parser.error("--profit-exit-threshold must be finite and non-negative")
+    if not isinstance(args.max_demo_orders, int) or not 1 <= args.max_demo_orders <= 32:
+        parser.error("--max-demo-orders must be between 1 and 32")
+    if isinstance(args.poll_seconds, bool) or not math.isfinite(args.poll_seconds) or not 1 <= args.poll_seconds <= 30:
+        parser.error("--poll-seconds must be between 1 and 30")
 
     connector = MT5Connector(terminal_path=args.terminal_path, timeout=15_000)
     gateway = ExecutionGateway(
         DemoExecutionConfig(
             enabled=True, operator_approved=True, emergency_stop=False,
             allowed_symbols=(args.symbol,), max_risk_fraction=MAX_DEMO_RISK_FRACTION,
-            max_spread_to_atr=0.08,
+            max_total_risk_fraction=args.max_total_risk_fraction,
+            max_spread_to_atr=0.20 if args.multi_position_scalping else 0.08,
         ),
     )
     runtime = TradingRuntime(execution_gateway=gateway)
     project_root = Path(__file__).resolve().parents[1]
     predictive_model = ({} if args.scalping_only else
                         {PREDICTIVE_TIMEFRAME: _active_predictive_model(project_root, PREDICTIVE_TIMEFRAME)})
-    pipeline = LiveAgentPipeline(connector, predictive_model=predictive_model)
+    pipeline = LiveAgentPipeline(
+        connector,
+        predictive_model=predictive_model,
+        scalping=ScalpingAgent(
+            allow_range_signals=args.multi_position_scalping,
+            max_spread_to_atr=0.20 if args.multi_position_scalping else 0.08,
+        ),
+        risk_max_total_risk_fraction=args.max_total_risk_fraction,
+        decision_min_supporting_agents=1 if args.multi_position_scalping else 2,
+    )
+    profit_manager = DemoProfitManager(api=mt5, magic=gateway.config.magic)
     enabled_timeframes = SCALPING_TIMEFRAMES if args.scalping_only else TIMEFRAMES
     args.demo_orders_sent = 0
     last_candles = {timeframe: None for timeframe in enabled_timeframes}
@@ -255,6 +368,11 @@ def main(argv=None):
             "predictive_model_version": (predictive_model.get(PREDICTIVE_TIMEFRAME) or {}).get("version"),
             "risk_fraction": args.risk_fraction, "stop_atr_multiple": args.stop_atr_multiple,
             "reward_risk": args.reward_risk, "once": args.once,
+            "multi_position_scalping": args.multi_position_scalping,
+            "max_open_positions": args.max_open_positions if args.multi_position_scalping else 1,
+            "max_total_risk_fraction": args.max_total_risk_fraction,
+            "max_runtime_seconds": args.max_runtime_seconds,
+            "max_demo_orders": args.max_demo_orders,
             "message": "Demo account verified; M1/M5 scalping and M15 predictive decisions use completed candles and protective stops.",
         }, separators=(",", ":")), flush=True)
         if args.once:
@@ -265,6 +383,14 @@ def main(argv=None):
         deadline = time.monotonic() + args.max_runtime_seconds
         while time.monotonic() < deadline:
             try:
+                if args.multi_position_scalping:
+                    closed = profit_manager.close_profitable_positions(
+                        args.symbol, profit_threshold=args.profit_exit_threshold,
+                    )
+                    if closed:
+                        print(json.dumps({"timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                                          "profit_exits": closed}, separators=(",", ":")), flush=True)
+                        last_candles = {timeframe: None for timeframe in enabled_timeframes}
                 for timeframe in enabled_timeframes:
                     completed = connector.get_candles(args.symbol, timeframe=timeframe, count=1, start_pos=1)
                     candle_time = completed.iloc[-1]["time"].to_pydatetime().isoformat()
@@ -277,7 +403,7 @@ def main(argv=None):
                     print(json.dumps({"status": "LIVE_DEMO_TEST_STOPPED", "reason": "max_demo_orders_reached",
                                       "accepted_orders": args.demo_orders_sent}, separators=(",", ":")), flush=True)
                     return 0
-                time.sleep(5)
+                time.sleep(args.poll_seconds)
             except KeyboardInterrupt:
                 raise
             except Exception as exc:

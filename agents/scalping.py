@@ -22,10 +22,11 @@ class ScalpingAgent:
 
     agent_id = "scalping"
     timeframes = ("M1", "M5")
-    feature_definition_version = "scalping-m1-m5-v2"
+    feature_definition_version = "scalping-m1-m5-v3"
 
     def __init__(self, *, max_spread_to_atr=0.08, max_market_snapshot_age_seconds=30,
-                 max_report_age_seconds=600, min_history_bars=40):
+                 max_report_age_seconds=600, min_history_bars=40,
+                 allow_range_signals=False):
         if (isinstance(max_spread_to_atr, bool) or not isinstance(max_spread_to_atr, (int, float))
                 or not math.isfinite(max_spread_to_atr) or not 0 < max_spread_to_atr <= 0.2):
             raise ValueError("max_spread_to_atr must be finite and in (0, 0.2]")
@@ -35,10 +36,13 @@ class ScalpingAgent:
             raise ValueError("max_report_age_seconds must be a positive integer")
         if not isinstance(min_history_bars, int) or min_history_bars < 30:
             raise ValueError("min_history_bars must be an integer >= 30")
+        if not isinstance(allow_range_signals, bool):
+            raise ValueError("allow_range_signals must be a boolean")
         self.max_spread_to_atr = float(max_spread_to_atr)
         self.max_market_snapshot_age_seconds = max_market_snapshot_age_seconds
         self.max_report_age_seconds = max_report_age_seconds
         self.min_history_bars = min_history_bars
+        self.allow_range_signals = allow_range_signals
 
     def analyze(
         self,
@@ -79,15 +83,37 @@ class ScalpingAgent:
         regime = self._evidence(market_report, "regime")
         volatility = self._evidence(market_report, "volatility_regime")
         transition = self._evidence(market_report, "volatility_transition")
-        if regime not in {"TREND_UP", "TREND_DOWN"} or transition != "False":
+        range_mode = self.allow_range_signals and regime == "RANGE"
+        if (regime not in {"TREND_UP", "TREND_DOWN"} and not range_mode) or transition != "False":
             return self._flat(instrument, timeframe, "market_regime_not_scalpable", regime, volatility)
-        if volatility not in {"LOW", "NORMAL"}:
+        if volatility not in {"LOW", "NORMAL"} and not range_mode:
             return self._flat(instrument, timeframe, "volatility_not_scalpable", regime, volatility)
 
-        desired = "LONG" if regime == "TREND_UP" else "SHORT"
-        if market_report.signal != desired or market_report.confidence < 0.55:
+        desired = (technical_report.signal if range_mode else
+                   "LONG" if regime == "TREND_UP" else "SHORT")
+        range_reversal = False
+        support_distance = self._finite_evidence(market_report, "support_distance_atr")
+        resistance_distance = self._finite_evidence(market_report, "resistance_distance_atr")
+        if range_mode and desired not in {"LONG", "SHORT"}:
+            # With no technical direction in a range, allow only a confirmed
+            # candle bounce close to the market agent's confirmed level.
+            support = self._finite_evidence(market_report, "support")
+            resistance = self._finite_evidence(market_report, "resistance")
+            if (support is not None and support_distance is not None
+                    and -0.05 <= support_distance <= 0.25):
+                desired = "LONG"
+                range_reversal = True
+            elif (resistance is not None and resistance_distance is not None
+                  and -0.25 <= resistance_distance <= 0.05):
+                desired = "SHORT"
+                range_reversal = True
+        if desired not in {"LONG", "SHORT"}:
+            return self._flat(instrument, timeframe, "directional_context_missing", regime, volatility)
+        if not range_mode and (market_report.signal != desired or market_report.confidence < 0.55):
             return self._flat(instrument, timeframe, "market_report_conflicts_with_regime", regime, volatility)
-        if technical_report.signal != desired or technical_report.confidence < 0.55:
+        technical_threshold = 0.50 if range_mode else 0.55
+        if (not range_reversal and
+                (technical_report.signal != desired or technical_report.confidence < technical_threshold)):
             return self._flat(instrument, timeframe, "technical_confirmation_missing_or_conflicting", regime, volatility)
 
         spread_ratio = self._finite_evidence(risk_report, "spread_to_atr")
@@ -135,10 +161,35 @@ class ScalpingAgent:
         extension_atr = abs(close - fast) / atr
         reclaim_long = prior_close <= prior_fast and close > fast
         reclaim_short = prior_close >= prior_fast and close < fast
-        long_setup = (desired == "LONG" and fast > slow and 50 <= rsi < 70
-                      and reclaim_long and momentum > 0 and extension_atr <= 0.5)
-        short_setup = (desired == "SHORT" and fast < slow and 30 < rsi <= 50
-                       and reclaim_short and momentum < 0 and extension_atr <= 0.5)
+        if range_reversal:
+            support = self._finite_evidence(market_report, "support")
+            resistance = self._finite_evidence(market_report, "resistance")
+            if desired == "LONG":
+                long_setup = (support is not None and support_distance is not None
+                              and -0.05 <= support_distance <= 0.25
+                              and close >= support - 0.05 * atr
+                              and float(last.low) <= support + 0.15 * atr
+                              and close > prior_close and close > float(last.open)
+                              and rsi <= 60)
+                short_setup = False
+            else:
+                short_setup = (resistance is not None and resistance_distance is not None
+                               and -0.25 <= resistance_distance <= 0.05
+                               and close <= resistance + 0.05 * atr
+                               and float(last.high) >= resistance - 0.15 * atr
+                               and close < prior_close and close < float(last.open)
+                               and rsi >= 40)
+                long_setup = False
+        elif range_mode:
+            long_setup = (desired == "LONG" and fast > slow and close > fast
+                          and momentum > 0 and extension_atr <= 0.75)
+            short_setup = (desired == "SHORT" and fast < slow and close < fast
+                           and momentum < 0 and extension_atr <= 0.75)
+        else:
+            long_setup = (desired == "LONG" and fast > slow and 50 <= rsi < 70
+                          and reclaim_long and momentum > 0 and extension_atr <= 0.5)
+            short_setup = (desired == "SHORT" and fast < slow and 30 < rsi <= 50
+                           and reclaim_short and momentum < 0 and extension_atr <= 0.5)
         if not (long_setup or short_setup):
             return self._flat(instrument, timeframe, "no_scalping_setup", regime, volatility,
                               f"spread_to_atr={spread_ratio:.6f}")
@@ -149,7 +200,7 @@ class ScalpingAgent:
                     + min(0.10, momentum_atr * 0.03))
         evidence = [
             f"feature_version={self.feature_definition_version}",
-            f"strategy=scalp_trend_pullback_reclaim", f"regime={regime}",
+            f"strategy={'range_reversal_demo' if range_reversal else 'range_momentum_demo' if range_mode else 'scalp_trend_pullback_reclaim'}", f"regime={regime}",
             f"volatility_regime={volatility}", f"signal={signal}",
             f"last_completed_candle_utc={last.time.isoformat()}",
             f"ema5={fast:.6f}", f"ema13={slow:.6f}", f"rsi7={rsi:.3f}",
@@ -157,9 +208,18 @@ class ScalpingAgent:
             f"ema_extension_atr={extension_atr:.4f}",
             f"spread_to_atr={spread_ratio:.6f}", f"risk_gate=passed",
         ]
+        if range_reversal:
+            evidence.extend((f"support_distance_atr={support_distance:+.4f}"
+                             if desired == "LONG" else
+                             f"resistance_distance_atr={resistance_distance:+.4f}",
+                             "entry_confirmation=completed_rejection_candle"))
         return make_report(
             self.agent_id, instrument, timeframe, signal, score,
-            f"{timeframe} trend pullback/reclaim setup detected for {signal}; candidate only, not an order.",
+            (f"{timeframe} range-reversal demo setup detected for {signal}; candidate only, not an order."
+             if range_reversal else
+             f"{timeframe} range-momentum demo setup detected for {signal}; candidate only, not an order."
+             if range_mode else
+             f"{timeframe} trend pullback/reclaim setup detected for {signal}; candidate only, not an order."),
             evidence=evidence,
             invalidation=(f"Next completed {timeframe} candle breaks the reclaim", "Trend regime changes",
                           "Risk veto, spread limit, or volatility filter fails"),
@@ -187,6 +247,8 @@ class ScalpingAgent:
     @classmethod
     def _finite_evidence(cls, report, key):
         value = cls._evidence(report, key)
+        if value in (None, "unavailable"):
+            return None
         try:
             number = float(value)
             return number if math.isfinite(number) else None
