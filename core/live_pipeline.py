@@ -117,6 +117,7 @@ class LiveAgentPipeline:
             reports.extend(items)
             decisions[tf] = self.orchestrator.evaluate(items, instrument, now=now, timeframe=tf)["decision"]
         return {"instrument": instrument, "timestamp": now, "account": account,
+                "risk_state": risk_state,
                 "tick": tick, "reports_by_timeframe": per_timeframe, "reports": reports,
                 "decisions": decisions, "economic_calendar": economic_calendar,
                 "economic_data": economic_data}
