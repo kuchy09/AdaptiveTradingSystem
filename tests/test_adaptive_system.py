@@ -516,6 +516,17 @@ def test_risk_agent_passes_complete_within_limit_snapshot_and_reports_metrics():
     assert "Risk limits passed" in result.summary
 
 
+def test_risk_agent_reports_zero_effective_age_for_tolerated_mt5_clock_lead():
+    now = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+    result = RiskAgent().review(
+        [], equity=1000, peak_equity=1000, spread=0.1, atr=1, now=now,
+        account_snapshot_time=now, market_snapshot_time=now + timedelta(milliseconds=500),
+    )
+    assert result.veto is False
+    assert "market_snapshot_clock_skew_seconds=0.500" in result.evidence
+    assert "market_snapshot_age_seconds=0.000" in result.evidence
+
+
 def test_risk_agent_fails_closed_on_nonfinite_or_mismatched_context():
     now = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
     mismatch = AgentReport("technical", "EURUSD", "H1", now, "LONG", 0.7, "wrong instrument")

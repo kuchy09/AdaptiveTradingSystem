@@ -243,6 +243,7 @@ class RiskAgent:
                 # can lead the local UTC clock by a fraction of a second.
                 if age >= -2.0:
                     evidence.append(f"{name}_snapshot_clock_skew_seconds={-age:.3f}")
+                    evidence.append(f"{name}_snapshot_age_seconds=0.000")
                 else:
                     reasons.append(f"future_{name}_snapshot")
             elif age > max_age:
