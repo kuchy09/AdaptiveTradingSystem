@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
-import threading
+import sqlite3
 import time
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
@@ -169,23 +169,94 @@ class GDELTNewsSource:
 
     endpoint = "https://api.gdeltproject.org/api/v2/doc/doc"
     default_query = '(gold OR bullion OR XAUUSD OR "Federal Reserve")'
-    _request_lock = threading.Lock()
-    _last_request_at = 0.0
 
-    def __init__(self, *, timeout=20, limit=25, query=None, timespan="6h"):
+    def __init__(self, *, timeout=20, limit=25, query=None, timespan="6h",
+                 cache_path=None, state_path=None):
         self.timeout = timeout
         self.limit = min(max(int(limit), 1), 250)
         self.query = query or self.default_query
         self.timespan = timespan
+        data_dir = Path(__file__).resolve().parents[2] / "data" / "feeds"
+        self.cache_path = Path(cache_path) if cache_path else data_dir / "gdelt_latest.json"
+        self.state_path = Path(state_path) if state_path else data_dir / "gdelt_request_state.sqlite3"
+        self.cache_max_age_seconds = 6 * 60 * 60
+        self.last_errors = []
+
+    def _cached_records(self, *, now=None):
+        now = now or datetime.now(timezone.utc)
+        try:
+            payload = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            retrieved = datetime.fromisoformat(str(payload["retrieved_at_utc"]).replace("Z", "+00:00"))
+            if retrieved.tzinfo is None:
+                return None
+            age = (now - retrieved.astimezone(timezone.utc)).total_seconds()
+            records = payload.get("records")
+            if 0 <= age <= self.cache_max_age_seconds and isinstance(records, list):
+                return records
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        return None
+
+    def _reserve_request_slot(self):
+        """Coordinate the public API's rate limit across processes on this machine."""
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self.state_path, timeout=30) as db:
+            db.execute("PRAGMA busy_timeout=30000")
+            db.execute("""CREATE TABLE IF NOT EXISTS gdelt_request_state (
+                id INTEGER PRIMARY KEY CHECK(id=1), last_requested REAL NOT NULL,
+                cooldown_until REAL NOT NULL DEFAULT 0)""")
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT last_requested,cooldown_until FROM gdelt_request_state WHERE id=1").fetchone()
+            now = time.time()
+            if row and row[1] > now:
+                db.commit()
+                return False
+            if row:
+                delay = max(0.0, 5.2 - (now - row[0]))
+                if delay:
+                    time.sleep(delay)
+                db.execute("UPDATE gdelt_request_state SET last_requested=?,cooldown_until=0 WHERE id=1",
+                           (time.time(),))
+            else:
+                db.execute("INSERT INTO gdelt_request_state(id,last_requested,cooldown_until) VALUES(1,?,0)",
+                           (now,))
+            db.commit()
+        return True
+
+    def _cool_down(self, seconds=30):
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self.state_path, timeout=30) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS gdelt_request_state (
+                id INTEGER PRIMARY KEY CHECK(id=1), last_requested REAL NOT NULL,
+                cooldown_until REAL NOT NULL DEFAULT 0)""")
+            db.execute("INSERT INTO gdelt_request_state(id,last_requested,cooldown_until) VALUES(1,?,?) "
+                       "ON CONFLICT(id) DO UPDATE SET cooldown_until=excluded.cooldown_until",
+                       (time.time(), time.time() + seconds))
+
+    def _save_cache(self, records):
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.cache_path.with_suffix(self.cache_path.suffix + ".tmp")
+        payload = {"retrieved_at_utc": datetime.now(timezone.utc).isoformat(), "records": records}
+        temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        temporary.replace(self.cache_path)
 
     def fetch(self, instrument="XAUUSD"):
         # GDELT asks clients to keep DOC API traffic below one request per
-        # five seconds. Serialize calls made by this process and leave margin.
-        with self._request_lock:
-            elapsed = time.monotonic() - type(self)._last_request_at
-            if elapsed < 5.1:
-                time.sleep(5.1 - elapsed)
-            type(self)._last_request_at = time.monotonic()
+        # five seconds. SQLite extends that limit across separately started runs.
+        try:
+            reserved = self._reserve_request_slot()
+        except (OSError, sqlite3.Error) as exc:
+            self.last_errors = [f"GDELT rate-limit state unavailable: {type(exc).__name__}"]
+            cached = self._cached_records()
+            if cached is not None:
+                return cached
+            raise FeedError(self.last_errors[0]) from exc
+        if not reserved:
+            self.last_errors = ["GDELT cooldown active after a recent provider error"]
+            cached = self._cached_records()
+            if cached is not None:
+                return cached
+            raise FeedError(self.last_errors[0])
         params = urlencode({
             "query": self.query,
             "mode": "artlist",
@@ -194,10 +265,23 @@ class GDELTNewsSource:
             "sort": "datedesc",
             "timespan": self.timespan,
         })
-        payload = _get_json(
-            f"{self.endpoint}?{params}", timeout=self.timeout,
-            retry_429_after_seconds=5.1,
-        )
+        try:
+            payload = _get_json(
+                f"{self.endpoint}?{params}", timeout=self.timeout,
+            )
+        except FeedError as exc:
+            try:
+                self._cool_down()
+            except (OSError, sqlite3.Error) as state_exc:
+                self.last_errors = [
+                    f"{exc}; cooldown state unavailable: {type(state_exc).__name__}"
+                ]
+            else:
+                self.last_errors = [str(exc)]
+            cached = self._cached_records()
+            if cached is not None:
+                return cached
+            raise
         articles = payload.get("articles", []) if isinstance(payload, dict) else None
         if not isinstance(articles, list):
             raise FeedError("GDELT returned an unexpected article-list response")
@@ -232,6 +316,11 @@ class GDELTNewsSource:
                 "id": str(url or ""),
                 "url": str(url or ""),
             })
+        self.last_errors = []
+        try:
+            self._save_cache(records)
+        except OSError as exc:
+            self.last_errors = [f"GDELT cache unavailable: {type(exc).__name__}"]
         return records
 
 
@@ -270,7 +359,9 @@ def _get_json(url, *, headers=None, timeout=8, retry_429_after_seconds=0):
                 continue
             raise FeedError(f"Feed request failed: HTTP {exc.code}") from exc
         except (URLError, TimeoutError, json.JSONDecodeError) as exc:
-            raise FeedError(f"Feed request failed: {type(exc).__name__}") from exc
+            reason = getattr(exc, "reason", None)
+            detail = type(reason).__name__ if reason is not None else type(exc).__name__
+            raise FeedError(f"Feed request failed: {detail}") from exc
     if not isinstance(payload, (dict, list)):
         raise FeedError("Feed returned an unexpected payload")
     return payload
