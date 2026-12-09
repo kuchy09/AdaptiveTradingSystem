@@ -22,6 +22,7 @@ class FakeMT5:
     def __init__(self, positions):
         self.positions = positions
         self.sent = []
+        self.estimated_close_profit = 0.20
 
     def positions_get(self, *, symbol=None, ticket=None):
         matches = self.positions
@@ -51,10 +52,13 @@ class FakeMT5:
         self.positions = [p for p in self.positions if p.ticket != request["position"]]
         return SimpleNamespace(retcode=self.TRADE_RETCODE_DONE, order=12, deal=34)
 
+    def order_calc_profit(self, *_args):
+        return self.estimated_close_profit
+
 
 def _position(ticket, *, magic=735021, profit=0.1, position_type=1):
     return SimpleNamespace(ticket=ticket, symbol="XAUUSD", type=position_type,
-                           volume=0.01, profit=profit, swap=0.0,
+                           volume=0.01, price_open=2000.0, profit=profit, swap=0.0,
                            commission=0.0, magic=magic)
 
 
@@ -73,3 +77,26 @@ def test_profit_manager_closes_only_its_profitable_demo_positions():
     assert api.sent[0]["position"] == 1
     assert api.sent[0]["type"] == api.ORDER_TYPE_BUY
     assert {position.ticket for position in api.positions} == {2, 3}
+
+
+def test_profit_manager_requires_positive_fresh_quote_profit_after_buffer():
+    api = FakeMT5([_position(1, profit=0.06)])
+    api.estimated_close_profit = -0.02
+    result = DemoProfitManager(api=api).close_profitable_positions("XAUUSD")
+    assert result[0]["status"] == "NO_LONGER_PROFITABLE"
+    assert result[0]["net_profit_at_recheck"] == -0.02
+    assert not api.sent
+
+
+def test_profit_manager_closes_only_after_fresh_profit_clears_buffer():
+    api = FakeMT5([_position(1, profit=0.20)])
+    result = DemoProfitManager(api=api).close_profitable_positions("XAUUSD")
+    assert result[0]["status"] == "CLOSED"
+    assert api.sent[0]["price"] == 2000.0
+
+
+def test_profit_manager_closes_at_any_positive_net_profit_by_default():
+    api = FakeMT5([_position(1, profit=0.01)])
+    api.estimated_close_profit = 0.01
+    result = DemoProfitManager(api=api).close_profitable_positions("XAUUSD")
+    assert result[0]["status"] == "CLOSED"

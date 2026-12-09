@@ -150,6 +150,14 @@ def _run_cycle(*, connector, pipeline, runtime, args, timeframe):
         print(json.dumps(record, separators=(",", ":")), flush=True)
         return candle_key
 
+    if args.multi_position_scalping and args.last_demo_entry_monotonic is not None:
+        elapsed = time.monotonic() - args.last_demo_entry_monotonic
+        if elapsed < args.entry_cooldown_seconds:
+            record["execution"] = "ENTRY_COOLDOWN_ACTIVE"
+            record["seconds_until_next_entry"] = round(args.entry_cooldown_seconds - elapsed, 2)
+            print(json.dumps(record, separators=(",", ":")), flush=True)
+            return candle_key
+
     if not bundle["risk_state"].get("trusted") or bundle["risk_state"].get("unresolved_positions", 0):
         record["execution"] = "BLOCKED_RISK_STATE"
         print(json.dumps(record, separators=(",", ":")), flush=True)
@@ -163,7 +171,9 @@ def _run_cycle(*, connector, pipeline, runtime, args, timeframe):
 
     if args.multi_position_scalping:
         remaining_order_slots = max(0, args.max_demo_orders - args.demo_orders_sent)
-        batch_size = min(open_slots, remaining_order_slots)
+        # A single candle represents one thesis, not six independent entries.
+        # Scale into later completed signals after the cooldown and risk refresh.
+        batch_size = min(open_slots, remaining_order_slots, args.max_entries_per_signal)
         batch = []
         for batch_index in range(batch_size):
             live_risk = pipeline.risk_source.snapshot(now=datetime.now(timezone.utc))
@@ -202,6 +212,7 @@ def _run_cycle(*, connector, pipeline, runtime, args, timeframe):
                 batch.append({"status": execution.get("status", "UNKNOWN")})
                 break
             args.demo_orders_sent += 1
+            args.last_demo_entry_monotonic = time.monotonic()
             batch.append({"status": "ACCEPTED", "side": decision.action,
                           "volume": execution.get("volume"), "order": execution.get("order"),
                           "deal": execution.get("deal"), "risk_fraction": round(effective_risk, 6),
@@ -277,8 +288,12 @@ def main(argv=None):
                         help="Run M1 and M5 scalping cycles only; skip M15 predictive trading")
     parser.add_argument("--multi-position-scalping", action="store_true",
                         help="Enable bounded M1/M5 demo scalping batches and profit exits")
-    parser.add_argument("--max-open-positions", type=int, choices=(6, 7, 8), default=6,
+    parser.add_argument("--max-open-positions", type=int, choices=(6, 7, 8), default=8,
                         help="Maximum XAUUSD positions to keep open in a demo scalping batch")
+    parser.add_argument("--max-entries-per-signal", type=int, choices=(1, 2), default=1,
+                        help="Maximum orders from one completed-candle signal; default stages one entry")
+    parser.add_argument("--entry-cooldown-seconds", type=int, default=5,
+                        help="Minimum time between new demo entries (default: 5 seconds)")
     parser.add_argument("--profit-exit-threshold", type=float, default=0.0,
                         help="Close managed positions when net floating profit exceeds this account-currency amount")
     parser.add_argument("--max-total-risk-fraction", type=float, default=None,
@@ -322,6 +337,10 @@ def main(argv=None):
         parser.error("--profit-exit-threshold must be finite and non-negative")
     if not isinstance(args.max_demo_orders, int) or not 1 <= args.max_demo_orders <= 32:
         parser.error("--max-demo-orders must be between 1 and 32")
+    if (isinstance(args.entry_cooldown_seconds, bool)
+            or not isinstance(args.entry_cooldown_seconds, int)
+            or not 5 <= args.entry_cooldown_seconds <= 600):
+        parser.error("--entry-cooldown-seconds must be between 5 and 600")
     if isinstance(args.poll_seconds, bool) or not math.isfinite(args.poll_seconds) or not 1 <= args.poll_seconds <= 30:
         parser.error("--poll-seconds must be between 1 and 30")
 
@@ -353,6 +372,7 @@ def main(argv=None):
     profit_manager = DemoProfitManager(api=mt5, magic=gateway.config.magic)
     enabled_timeframes = SCALPING_TIMEFRAMES if args.scalping_only else TIMEFRAMES
     args.demo_orders_sent = 0
+    args.last_demo_entry_monotonic = None
     last_candles = {timeframe: None for timeframe in enabled_timeframes}
     try:
         connector.connect()
@@ -375,6 +395,8 @@ def main(argv=None):
             "max_total_risk_fraction": args.max_total_risk_fraction,
             "max_runtime_seconds": args.max_runtime_seconds,
             "max_demo_orders": args.max_demo_orders,
+            "max_entries_per_signal": args.max_entries_per_signal,
+            "entry_cooldown_seconds": args.entry_cooldown_seconds,
             "message": "Demo account verified; M1/M5 scalping and M15 predictive decisions use completed candles and protective stops.",
         }, separators=(",", ":")), flush=True)
         if args.once:
@@ -392,6 +414,8 @@ def main(argv=None):
                     if closed:
                         print(json.dumps({"timestamp_utc": datetime.now(timezone.utc).isoformat(),
                                           "profit_exits": closed}, separators=(",", ":")), flush=True)
+                        if any(item.get("status") == "CLOSED" for item in closed):
+                            args.last_demo_entry_monotonic = None
                         last_candles = {timeframe: None for timeframe in enabled_timeframes}
                 for timeframe in enabled_timeframes:
                     completed = connector.get_candles(args.symbol, timeframe=timeframe, count=1, start_pos=1)

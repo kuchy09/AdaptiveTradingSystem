@@ -10,10 +10,16 @@ from infrastructure.execution.safety import ExecutionDisabledError
 class DemoProfitManager:
     """Close only this system's demo positions after positive net floating P/L."""
 
-    def __init__(self, *, api=None, magic=735021, deviation_points=20):
+    def __init__(self, *, api=None, magic=735021, deviation_points=20,
+                 expected_profit_buffer=0.0):
+        if (isinstance(expected_profit_buffer, bool)
+                or not isinstance(expected_profit_buffer, (int, float))
+                or not math.isfinite(expected_profit_buffer) or expected_profit_buffer < 0):
+            raise ValueError("expected_profit_buffer must be finite and non-negative")
         self.api = api
         self.magic = int(magic)
         self.deviation_points = int(deviation_points)
+        self.expected_profit_buffer = float(expected_profit_buffer)
 
     def managed_positions(self, symbol):
         api = self._api()
@@ -84,9 +90,30 @@ class DemoProfitManager:
         latest_net = (float(getattr(latest, "profit", 0.0))
                       + float(getattr(latest, "swap", 0.0))
                       + float(getattr(latest, "commission", 0.0)))
-        if latest_net <= profit_threshold:
+        latest_tick = api.symbol_info_tick(symbol)
+        if latest_tick is None:
+            raise ExecutionDisabledError("MT5 did not provide a fresh tick before profit close")
+        price = float(latest_tick.bid if close_type == api.ORDER_TYPE_SELL else latest_tick.ask)
+        request["price"] = price
+        checked = api.order_check(request)
+        if checked is None or getattr(checked, "retcode", None) != 0:
+            raise ExecutionDisabledError(f"MT5 rejected refreshed profit-close precheck: {checked!r}")
+        net_at_close = latest_net
+        calculator = getattr(api, "order_calc_profit", None)
+        if callable(calculator):
+            position_order_type = (api.ORDER_TYPE_BUY if position.type == api.POSITION_TYPE_BUY
+                                   else api.ORDER_TYPE_SELL)
+            calculated = calculator(position_order_type, symbol, float(position.volume),
+                                    float(position.price_open), price)
+            if calculated is None or not math.isfinite(float(calculated)):
+                raise ExecutionDisabledError("MT5 could not estimate net P/L at the refreshed close quote")
+            net_at_close = (float(calculated) + float(getattr(latest, "swap", 0.0))
+                            + float(getattr(latest, "commission", 0.0)))
+        required_profit = float(profit_threshold) + self.expected_profit_buffer
+        if net_at_close <= required_profit:
             return {"ticket": int(position.ticket), "status": "NO_LONGER_PROFITABLE",
-                    "net_profit_at_recheck": latest_net}
+                    "net_profit_at_recheck": round(net_at_close, 6),
+                    "minimum_net_profit": required_profit}
         result = api.order_send(request)
         accepted = {api.TRADE_RETCODE_DONE, api.TRADE_RETCODE_DONE_PARTIAL}
         if result is None or getattr(result, "retcode", None) not in accepted:
