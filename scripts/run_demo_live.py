@@ -290,8 +290,8 @@ def main(argv=None):
                         help="Enable bounded M1/M5 demo scalping batches and profit exits")
     parser.add_argument("--max-open-positions", type=int, choices=(6, 7, 8), default=8,
                         help="Maximum XAUUSD positions to keep open in a demo scalping batch")
-    parser.add_argument("--max-entries-per-signal", type=int, choices=(1, 2), default=1,
-                        help="Maximum orders from one completed-candle signal; default stages one entry")
+    parser.add_argument("--max-entries-per-signal", type=int, choices=(1, 2, 3, 4, 5, 6, 7, 8), default=8,
+                        help="Maximum orders opened together from one completed-candle signal (default: 8)")
     parser.add_argument("--entry-cooldown-seconds", type=int, default=5,
                         help="Minimum time between new demo entries (default: 5 seconds)")
     parser.add_argument("--profit-exit-threshold", type=float, default=0.0,
