@@ -183,7 +183,7 @@ def _run_cycle(*, connector, pipeline, runtime, args, timeframe):
                               "minimum_volume_risk_fraction": round(minimum_risk, 6)})
                 break
             effective_risk = min(MAX_DEMO_RISK_FRACTION,
-                                 max(args.risk_fraction, minimum_risk * 1.001))
+                                 max(args.risk_fraction, minimum_risk * 1.10))
             plan["risk_fraction"] = effective_risk
             try:
                 result = runtime.process(
@@ -233,7 +233,7 @@ def _run_cycle(*, connector, pipeline, runtime, args, timeframe):
         return candle_key
     effective_risk_fraction = min(
         MAX_DEMO_RISK_FRACTION,
-        max(args.risk_fraction, minimum_volume_risk_fraction * 1.001),
+        max(args.risk_fraction, minimum_volume_risk_fraction * 1.10),
     )
     plan["risk_fraction"] = effective_risk_fraction
     record["risk_fraction"] = round(effective_risk_fraction, 6)
